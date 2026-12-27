@@ -89,7 +89,8 @@ def test_lean_call_preserves_routing_and_uses_only_temporary_overrides(monkeypat
         assert "features.shell_tool=false" in overrides
         assert "features.plugins=false" in overrides and "features.apps=false" in overrides
         assert "project_doc_max_bytes=0" in overrides and 'web_search="disabled"' in overrides
-        assert any(str(skill) in x and "enabled=false" in x for x in overrides)
+        assert any(json.dumps(os.path.realpath(skill)) in x and "enabled=false" in x
+                   for x in overrides)
         assert "mcp_servers.acme-db.enabled=false" in overrides
         assert "--disable" in cmd and "hooks" in cmd
         assert kwargs["stdin"] is subprocess.DEVNULL
@@ -255,7 +256,7 @@ def test_skill_discovery_handles_symlinks_without_revisiting_cycles(monkeypatch,
         (skill.parent / "cycle").symlink_to(root, target_is_directory=True)
     except OSError as error:
         pytest.skip(f"symlink unavailable: {error}")
-    assert sidecall._codex_skill_paths({"CODEX_HOME": str(home)}) == [str(skill)]
+    assert sidecall._codex_skill_paths({"CODEX_HOME": str(home)}) == [os.path.realpath(skill)]
 
 
 def test_a_failed_probe_is_remembered_for_an_hour_not_a_day(monkeypatch, tmp_path):
