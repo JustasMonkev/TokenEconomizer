@@ -26,7 +26,7 @@ import time
 from dataclasses import replace
 
 from .. import trace
-from . import accounting, denylist, scoped_facts, sidecall
+from . import accounting, denylist, scoped_facts, sidecall, toolcheck
 from . import adapter as live_adapter
 from .adapter import LiveAdapter, load_catalog
 from .config import load_config
@@ -55,6 +55,10 @@ FOLD_LOCK_WAIT_S = sidecall.TIMEOUT_S + 60
 # regardless, so a repository whose sessions never pause still gets it.
 PENDING_MAX_S = 24 * 3600
 WAITER_POLL_S = 600     # how often the waiter looks again, and so how fresh its heartbeat is
+# Once a checkout already has an applied deny list, trickle updates of 1-2 tools wait for
+# `toolprune_batch_days` (or until at least `BATCH_MIN_ITEMS` accumulate) so incremental updates
+# do not repeatedly invalidate prompt caches on resumed conversations.
+BATCH_MIN_ITEMS = 3
 
 
 def _run_dir(workdir, trace_path):
@@ -312,6 +316,8 @@ def _fold_toolprune(ctx, adapter, run_dir, session_id, transcript=None, workdir=
         proposal = [t for t in raw if t not in applied and t not in kept]
     doc["proposal"] = proposal
     doc["new_in_proposal"] = sorted(set(proposal) - set(st.get("proposal", [])))
+    if st.get("auto_applied_at"):
+        doc["auto_applied_at"] = dict(st["auto_applied_at"])
     if imported:
         # A session from the agent's history writes nothing and drops nothing that waits; what
         # it proposes waits for `toolprune apply`.
@@ -458,6 +464,8 @@ def _fold_toolprune_codex(ctx, adapter, session_id, transcript, workdir, prompts
            "proposal": proposal, "updated": time.time(), "cost_guard": guard,
            "restore_error": restore_error,
            "new_in_proposal": sorted(set(proposal) - set(prior.get("proposal", [])))}
+    if prior.get("auto_applied_at"):
+        doc["auto_applied_at"] = dict(prior["auto_applied_at"])
     if ctx.config.toolprune == "auto" and proposal and not ctx.config.shadow:
         _hold(doc, prior, proposal, ctx.repo.root)
     ctx.store.write("untool.json", doc)
@@ -481,8 +489,21 @@ def _hold(doc, prior, proposal, root):
     pend = prior.get("auto_pending") or {}
     doc["auto_pending"] = {"items": list(proposal), "root": root,
                            "since": pend.get("since") or time.time()}
+    if pend.get("ready_since"):
+        doc["auto_pending"]["ready_since"] = pend["ready_since"]
     if prior.get("auto_apply_refused"):
         doc["auto_apply_refused"] = prior["auto_apply_refused"]
+
+
+def _last_auto_applied(ctx, unt, root):
+    """Timestamp of the last deny-list update for `root`, for incremental batch cooldown."""
+    by_root = unt.get("auto_applied_at")
+    if isinstance(by_root, dict):
+        ts = by_root.get(os.path.realpath(root))
+        if ts:
+            return float(ts)
+    doc = ctx.store.read(denylist.APPLIED) or {}
+    return float(doc.get("updated") or 0)
 
 
 def last_activity(ctx):
@@ -519,17 +540,35 @@ def apply_pending(ctx, now=None):
         if not pend:
             return None
         root = pend.get("root") or ctx.repo.root
-        done = set(denylist.applied_for(ctx.store, root, ctx.host.name))
-        done |= set(denylist.kept_for(ctx.store, root, ctx.host.name))
+        applied = set(denylist.applied_for(ctx.store, root, ctx.host.name))
+        done = applied | set(denylist.kept_for(ctx.store, root, ctx.host.name))
         items = unprotected(ctx, [t for t in pend.get("items") or [] if t not in done])
         if items and ctx.config.toolprune == "auto" and not ctx.config.shadow:
+            batch_s = ctx.config.toolprune_batch_days * 86400
+            last_at = _last_auto_applied(ctx, unt, root) if (applied and batch_s > 0) else 0.0
+            if last_at > 0 and len(items) < BATCH_MIN_ITEMS and now - last_at < batch_s:
+                return batch_s - (now - last_at)
             idle = now - last_activity(ctx)
             quiet_s = ctx.config.toolprune_quiet_minutes * 60
-            waited = now - float(pend.get("since") or now)
+            since = float(pend.get("since") or now)
+            if last_at > 0:
+                if pend.get("ready_since"):
+                    eligible = float(pend["ready_since"])
+                elif len(items) >= BATCH_MIN_ITEMS and now - last_at < batch_s:
+                    eligible = now
+                    if idle < quiet_s:
+                        pend["ready_since"] = now
+                        ctx.store.write("untool.json", unt)
+                else:
+                    eligible = max(since, last_at + batch_s)
+            else:
+                eligible = since
+            waited = now - eligible
             if idle < quiet_s and waited < PENDING_MAX_S:
                 return min(quiet_s - idle, PENDING_MAX_S - waited)
             try:
                 unt["auto_applied"] = denylist.apply(root, items, ctx.store, host=ctx.host.name)
+                unt.setdefault("auto_applied_at", {})[os.path.realpath(root)] = now
                 unt["proposal"] = [t for t in unt.get("proposal") or [] if t not in items]
                 unt.pop("auto_apply_refused", None)
             except RuntimeError as e:      # an unreadable, committed or redirected file
@@ -544,9 +583,11 @@ def apply_pending(ctx, now=None):
 
 def schedule_pending(ctx):
     """Look at the pending deny list now and, if it has to wait, leave a detached
-    `te toolprune apply-pending` to write it later (only the look, when TE_FOLD_SYNC=1)."""
+    `te toolprune apply-pending` to write it later (only the look, when TE_FOLD_SYNC=1).
+    Multi-day batch cooldowns (`wait > PENDING_MAX_S`) are left for a later fold instead of
+    keeping a waiter alive for days."""
     wait = apply_pending(ctx)
-    if wait is not None and ctx.env.get("TE_FOLD_SYNC") != "1":
+    if wait is not None and wait <= PENDING_MAX_S and ctx.env.get("TE_FOLD_SYNC") != "1":
         ctx.spawn(["toolprune", "apply-pending"], "fold.log")
     return wait
 
@@ -651,6 +692,10 @@ def fold_locked(ctx, session_id, transcript_path=None, imported=False, span=None
             if unt and unt.get("pending") and not imported:
                 schedule_pending(ctx)
             if not imported:
+                try:
+                    toolcheck.maybe_refresh_catalog(ctx)
+                except Exception:
+                    pass
                 ctx.host.settle(transcript)
             usage = ctx.host.session_usage(transcript)
             eff, priced_by = accounting.effective(usage)

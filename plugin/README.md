@@ -937,18 +937,20 @@ and are shared by every agent working in it. The examples use Claude Code's form
 
 | Key | Default | What it sets |
 |---|---|---|
-| `microskills_max_facts` | `4` | the most facts from repeated failures injected at session start (the proposer's facts are not capped) |
-| `microskills_max_tokens` | `150` | the size of those facts' block, in tokens (about 4 characters each) |
+| `microskills_max_facts` | `4` | the most facts injected at session start (shared cap across LLM-free and proposed facts) |
+| `microskills_max_tokens` | `150` | the size of the injected micro-skills block, in tokens (about 4 characters each) |
 | `microskills_propose_every` | `3` | sessions between runs of the fact proposer (the first run comes one session early: after the second, by default) |
 | `microskills_repo_scope` | `off` | on Claude Code, learn the facts a command shows in the repository the call ran in, not the one the session started in; those facts are injected only in sessions started in that repository |
 | `toolprune_evidence` | `10` | prompts a never-used tool must go unused, over at least `toolprune_min_sessions` sessions, before it is left out (three times as many for `NotebookEdit` and Codex's `image_media`; the web is never proposed) |
 | `toolprune_min_sessions` | `2` | sessions those prompts must span; `1` lets a single session's prompts decide |
 | `toolprune_sessions` | `5` | or this many sessions, however few prompts they ran |
 | `toolprune_quiet_minutes` | `60` | how long the repository's sessions must have been idle before `auto` writes a deny list, so that no conversation resumed while its prompt cache is warm loses it (a list is written at the latest a day after it formed); `0` writes at once |
+| `toolprune_batch_days` | `7` | minimum days between incremental `auto` deny-list updates once a checkout already has one, unless at least 3 new items have accumulated (`0` disables batch cooldown) |
+| `toolprune_auto_catalog` | `on` | on Claude Code and Copilot, automatically refresh the local tool catalog in the background once per CLI binary version after a session folds (0 model tokens) |
 | `toolprune_protect` | none | tools never left out however long they go unused, by name or pattern (`mcp__headroom__*`), separated by commas (on Codex, capability packages: `collaboration`, `goals`, `image_media`); a deny rule the plugin added for one is removed at the next fold, and rules you wrote are never touched |
 | `loopguard_aggr` | `default` | the guard's threshold preset: `conservative`, `default` or `aggressive` |
 | `loopguard_nudges` | `1` | redirects per turn before the guard only tells you |
-| `loopguard_single_pass` | `off` | when on, ask the stuck judge for the redirect in the same model call instead of running a separate redirect-writer call (when judge and redirect use the same non-local route); falls back to the separate writer if no redirect is returned |
+| `loopguard_single_pass` | `on` | when on, ask the stuck judge for the redirect in the same model call instead of running a separate redirect-writer call (when judge and redirect use the same non-local route); falls back to the separate writer if no redirect is returned |
 | `loopguard.<name>` | from the preset | one guard threshold, set by hand (below) |
 
 The guard looks for a turn that keeps editing the same files and hitting the same failures. It

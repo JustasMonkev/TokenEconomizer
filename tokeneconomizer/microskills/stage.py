@@ -33,7 +33,19 @@ class ComposedDistiller:
 
     def render(self, task=None):
         a = self.env.render(task)
-        b = self.dist.render(task)
+        exclude = self.env.injectable_claims() if a else ()
+        if self.dist.generic:
+            used_facts = sum(1 for ln in a.splitlines() if ln.startswith("- "))
+            rem_facts = (max(0, self.dist.max_facts - used_facts)
+                         if self.dist.max_facts > 0 else None)
+            rem_tokens = (max(0, self.dist.max_tokens * 4 - len(a)) // 4
+                          if self.dist.max_tokens > 0 else None)
+            # Share one header when envfacts already rendered, saving ~85 chars/request and
+            # freeing budget inside `max_tokens` for an extra proposer fact.
+            b = self.dist.render(task, max_facts=rem_facts, max_tokens=rem_tokens,
+                                 exclude_claims=exclude, include_header=not a)
+            return (a + b) if (a or b) else ""
+        b = self.dist.render(task, exclude_claims=exclude)
         return (a + ("\n" if a and b else "") + b) if (a or b) else ""
 
     def injected_ids(self):
@@ -94,11 +106,21 @@ class PrefixStage(Stage):
             # The paid proposer; with `envfacts+distiller` it is told which claims the free
             # layer already injects, so it authors only facts beyond them.
             external = env.injectable_claims if env is not None else None
+            dist_caps = {}
+            if getattr(vocab, "generic", False) or getattr(cfg, "max_facts", 0) or getattr(
+                    cfg, "max_tokens", 0):
+                from . import envfacts as _ef
+                dist_caps = {
+                    "max_facts": (getattr(cfg, "max_facts", 0)
+                                  or (_ef.MAX_FACTS if getattr(vocab, "generic", False) else 0)),
+                    "max_tokens": (getattr(cfg, "max_tokens", 0)
+                                   or (_ef.MAX_TOKENS if getattr(vocab, "generic", False) else 0)),
+                }
             dist = (Distiller(repo, runner=runner, model=optimizer_model,
-                              external_facts=external, vocab=vocab) if fresh
+                              external_facts=external, vocab=vocab, **dist_caps) if fresh
                     else Distiller.load(repo, results_root, runner=runner,
                                         model=optimizer_model, external_facts=external,
-                                        vocab=vocab))
+                                        vocab=vocab, **dist_caps))
             if env is not None:
                 self.reason = "envfacts+manual-distill"
                 self.distiller = ComposedDistiller(env, dist)

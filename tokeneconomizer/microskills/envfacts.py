@@ -100,7 +100,8 @@ class EnvFact:
             return (f"{_usage(p['a'])} fails here with {_ERROR_PHRASE.get(e, e)}; "
                     f"{_usage(b)} works.")
         if self.family == "boundary":
-            hosts = [h for h, _ in Counter(p.get("hosts", {})).most_common(3)]
+            top = sorted((p.get("hosts") or {}).items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+            hosts = sorted(h for h, _ in top)
             return ("Outbound connections to " + _join(hosts) +
                     " are refused here; nothing can be fetched from them.")
         if self.family == "arg_repair":
@@ -108,7 +109,7 @@ class EnvFact:
                 return (f"{_usage(p['form'], '')} takes dotted test labels (`module.Class.test`, "
                         f"not `module::Class::test`).")
             a, b = min((k.split(" ", 1) for k in p.get("examples") or {"x x": 1}),
-                       key=lambda ab: len(ab[0]))
+                       key=lambda ab: (len(ab[0]), ab[0], ab[1]))
             return (f"{_usage(p['form'], '')} takes test labels without the `{p['param']}` prefix "
                     f"(`{b}`, not `{a}`).")
         if self.family == "env_value":
@@ -305,12 +306,18 @@ class EnvFactsDistiller(Forgetting):
                  if f.injectable() and f.claim() and lint_ok(f.claim())]
         prio = {"form_repair": 0, "arg_repair": 1, "env_value": 2, "absent_tool": 3,
                 "empty_probe": 4, "boundary": 5}
+        stable_key = lambda f: (prio.get(f.family, 9),
+                                0 if f.params.get("intent") == "run_interpreter" else 1,
+                                f.id)
+        # Rank candidates by priority and firing rate so the highest-value facts win budget
+        # contention, then order the chosen subset stably by (priority, intent, id) so minor
+        # firing-rate shifts across sessions never reorder lines and bust the prompt cache.
         cands.sort(key=lambda f: (prio.get(f.family, 9),
                                   0 if f.params.get("intent") == "run_interpreter" else 1,
-                                  -f.firing_rate()))
+                                  -f.firing_rate(), f.id))
         chosen = []
         for f in cands:
-            trial = chosen + [f]
+            trial = sorted(chosen + [f], key=stable_key)
             if len(trial) > self.max_facts:
                 break
             text = self.header + "\n" + "\n".join(f"- {t}" for t in self._merged_lines(trial))
@@ -328,17 +335,20 @@ class EnvFactsDistiller(Forgetting):
                 groups.setdefault(_root(f.working_form() or ""), []).append(f)
             else:
                 lines.append(f.claim())
-        for _root_key, fs in groups.items():
+        form_lines = []
+        for _root_key, fs in sorted(groups.items()):
+            fs = sorted(fs, key=lambda f: f.id)
             if len(fs) == 1:
-                lines.insert(0, fs[0].claim())
+                form_lines.append(fs[0].claim())
                 continue
-            a_forms = _join([_usage(f.params["a"]) for f in fs])
+            a_forms = _join(sorted({_usage(f.params["a"]) for f in fs}))
             errs = sorted({_ERROR_PHRASE.get(f._best("error_counts") or "", "") for f in fs}
                           - {""})
             bs = sorted({_usage(f.working_form()) for f in fs})
-            lines.insert(0, f"{a_forms} fail here ({', '.join(errs) or 'environment error'}); "
-                            f"{_join(bs)} {'works' if len(bs) == 1 else 'work'}.")
-        return lines
+            form_lines.append(
+                f"{a_forms} fail here ({', '.join(errs) or 'environment error'}); "
+                f"{_join(bs)} {'works' if len(bs) == 1 else 'work'}.")
+        return form_lines + lines
 
     # ---- update --------------------------------------------------------------------
     def update(self, transcript_path, iid="", resolved=None, edited=None, root=None):

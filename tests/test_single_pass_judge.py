@@ -1,4 +1,4 @@
-"""Tests for opt-in `loopguard_single_pass` judge+redirect behavior."""
+"""Tests for `loopguard_single_pass` judge+redirect behavior."""
 import json
 
 from tokeneconomizer.loopguard import judge as loop_judge
@@ -25,17 +25,17 @@ def test_single_pass_prompt_has_one_json_instruction_and_writer_constraints():
 
 def test_single_pass_config_default_env_and_config_show(tmp_path, monkeypatch, capsys):
     cfg = LiveConfig()
-    assert cfg.loopguard_single_pass is False
+    assert cfg.loopguard_single_pass is True
 
-    env_cfg = load_config(str(tmp_path), env={"TE_LOOPGUARD_SINGLE_PASS": "1"})
-    assert env_cfg.loopguard_single_pass is True
+    env_cfg = load_config(str(tmp_path), env={"TE_LOOPGUARD_SINGLE_PASS": "0"})
+    assert env_cfg.loopguard_single_pass is False
 
     monkeypatch.setenv("TOKENECONOMIZER_HOME", str(tmp_path / "te"))
-    monkeypatch.setenv("TE_LOOPGUARD_SINGLE_PASS", "true")
+    monkeypatch.setenv("TE_LOOPGUARD_SINGLE_PASS", "false")
     monkeypatch.chdir(tmp_path)
     assert cli.main(["--cwd", str(tmp_path), "config", "show"]) == 0
     shown = json.loads(capsys.readouterr().out)
-    assert shown["loopguard"]["loopguard_single_pass"] is True
+    assert shown["loopguard"]["loopguard_single_pass"] is False
     assert "loopguard_single_pass" not in shown["other"]
 
 
@@ -51,8 +51,8 @@ def _make_ctx(tmp_path, extra_env=None):
     return LiveContext.build(host=HOSTS["claude"](), cwd=str(work), env=env)
 
 
-def test_default_mode_runs_two_calls_without_with_nudge(tmp_path, monkeypatch):
-    ctx = _make_ctx(tmp_path)
+def test_two_pass_mode_runs_two_calls_without_with_nudge(tmp_path, monkeypatch):
+    ctx = _make_ctx(tmp_path, {"TE_LOOPGUARD_SINGLE_PASS": "0"})
     assert ctx.config.loopguard_single_pass is False
     seen = []
 
@@ -79,7 +79,8 @@ def test_default_mode_runs_two_calls_without_with_nudge(tmp_path, monkeypatch):
 
 
 def test_single_pass_enabled_skips_second_call_or_falls_back_when_empty(tmp_path, monkeypatch):
-    ctx = _make_ctx(tmp_path, {"TE_LOOPGUARD_SINGLE_PASS": "1"})
+    ctx = _make_ctx(tmp_path)
+    assert ctx.config.loopguard_single_pass is True
     calls = []
 
     def fake_judge_with_nudge(prompt, model="agent"):

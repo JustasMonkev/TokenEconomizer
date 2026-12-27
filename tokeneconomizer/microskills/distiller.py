@@ -38,6 +38,9 @@ ABSTAIN_GATE   = 0.5    # tick is "abstaining" if >= this frac of window cmds ar
 STATE_SUBDIR   = "manual_state"
 BLOB_CAP       = 20_000  # characters of a saved digest's raw commands (twice that of output)
 MAX_LINE       = 400    # characters of a fact's claim, and of the line it injects
+PROMPT_MAX_EDITED_FILES = 15  # cap edited basenames shown in one generic proposer digest
+IDLE_BACKOFF_MAX_SHIFT = 3    # steady-state proposer backoff cap (up to 8x PROPOSE_EVERY)
+KNOWN_CMDS_CAP = 64           # bounded command-template memory across proposer ticks
 
 # ---- regexes ---------------------------------------------------------------
 PYTEST_RE = re.compile(r"-m\s+pytest|\bpytest\b|\bpy\.test\b")
@@ -492,12 +495,51 @@ PROPOSER_SYSTEM_GENERIC = (_GENERIC_HEAD + PROPOSER_SYSTEM[len(_PROPOSER_HEAD):]
     "repro_written, importerror, badarg, ran_tests", ", ".join(GENERIC_PREDICATES))
 
 
+def _compact_proposer_view(dg):
+    """Token-compact projection of a generic digest for the proposer prompt: drops raw blobs,
+    omits null/false/empty fields and falsy features, caps large edited-file lists (the full
+    list stays in `dg` for lifecycle drift), and drops `cmd_templates` already shown in
+    `check_commands` or `failed_commands`."""
+    view = proposer_view(dg)
+    out = {}
+    shown_cmds = set(view.get("check_commands") or ())
+    for item in view.get("failed_commands") or ():
+        if isinstance(item, dict) and item.get("cmd"):
+            shown_cmds.add(item["cmd"])
+    for k, v in view.items():
+        if k == "edited_files" and isinstance(v, list):
+            if not v:
+                continue
+            if len(v) > PROMPT_MAX_EDITED_FILES:
+                out[k] = v[:PROMPT_MAX_EDITED_FILES]
+                out["edited_files_total"] = len(v)
+            else:
+                out[k] = v
+            continue
+        if k == "cmd_templates" and isinstance(v, list):
+            deduped = [c for c in v if c not in shown_cmds]
+            if deduped:
+                out[k] = deduped
+            continue
+        if k == "features" and isinstance(v, dict):
+            active = {fk: fv for fk, fv in v.items() if fv}
+            if active:
+                out[k] = active
+            continue
+        if k in ("iid", "n_cmds"):
+            out[k] = v
+        elif v is not None and v is not False and v != [] and v != {}:
+            out[k] = v
+    return out
+
+
 def build_proposer_prompt(repo, window, existing, existing_feats, raw_excerpts,
                           external=(), generic=False):
     """`existing` maps each fact id to its claim (ids alone are accepted). The plugin's
     (`generic`) prompt shows the claims, so a fact already held is not authored again under a
     new id; the experiments' prompt names the ids alone, as the paper ran it."""
-    view = [proposer_view(d) for d in window]
+    view = ([_compact_proposer_view(d) for d in window] if generic
+            else [proposer_view(d) for d in window])
     existing = existing if isinstance(existing, dict) else dict.fromkeys(existing, "")
     if generic:
         known = ("\n\nExisting facts, as `id: claim` (do NOT restate or paraphrase one under a "
@@ -509,11 +551,13 @@ def build_proposer_prompt(repo, window, existing, existing_feats, raw_excerpts,
         known = ("\n\nExisting fact ids (re-emit an id with ONLY detector.contradict changed to "
                  "revise its contradiction condition, else use a NEW id):\n"
                  + (", ".join(sorted(existing)) or "(none)"))
+    digests_json = (json.dumps(view, separators=(",", ":")) if generic
+                    else json.dumps(view, indent=1))
     p = ((PROPOSER_SYSTEM_GENERIC if generic else PROPOSER_SYSTEM)
          + f"\n\nRepo: {repo}"
          + known
          + "\n\nExisting feature names:\n" + (", ".join(sorted(existing_feats)) or "(none)")
-         + "\n\nTask digests (chronological):\n" + json.dumps(view, indent=1))
+         + "\n\nTask digests (chronological):\n" + digests_json)
     if raw_excerpts:
         p += ("\n\nRAW command excerpts from recent tasks the current extractors did "
               "NOT cover (author extractors to reach these if they hide a durable "
@@ -615,10 +659,14 @@ class Distiller(Forgetting):
     """
     FACT_CLS = Fact
 
-    def __init__(self, repo, runner=None, model="agent", external_facts=None, vocab=None):
+    def __init__(self, repo, runner=None, model="agent", external_facts=None, vocab=None,
+                 max_facts=None, max_tokens=None):
         self.repo = repo
         # The plugin's generic reading (`Vocabulary.generic`): the generic digest and prompt.
         self.generic = bool(getattr(vocab, "generic", False))
+        # Optional caps on the rendered block (0 = uncapped, preserving experiment behavior).
+        self.max_facts = int(max_facts or 0)
+        self.max_tokens = int(max_tokens or 0)
         # Zero-arg callable returning claims another layer already injects (see
         # build_proposer_prompt); None when the distiller runs alone.
         self.external_facts = external_facts
@@ -629,6 +677,8 @@ class Distiller(Forgetting):
         self.model = model
         self.opt_tokens = 0.0           # cumulative effective proposer cost
         self.last_propose = -1
+        self.idle_propose_ticks = 0     # consecutive generic ticks admitting nothing new
+        self.known_cmds = set()         # command templates already seen at/before last propose
         self.extractors = {}            # name -> Extractor
         self.raw_window = []            # bounded recent [(cmd,out)] per task
         self.forgotten = {}             # id -> {claim, record}: never admitted again
@@ -703,13 +753,25 @@ class Distiller(Forgetting):
         # the same basis (prompt at 1x, reply at 5x), so a CLI that reports none is not free.
         self.opt_tokens += runner_effective_or_approx(self.runner, prompt, raw or "", eff)
         exts, facts = parse_payload(raw)
+        admitted = 0
         for e in exts:
-            self._admit_extractor(e)              # append-only
+            if self._admit_extractor(e):          # append-only
+                admitted += 1
         # A forgotten id is refused at admission anyway: keep it from taking a candidate slot.
         facts = [f for f in facts if f.get("id") not in self.forgotten]
         for spec in facts[:MAX_CANDS]:
-            self._admit(spec)
+            if self._admit(spec)[0]:
+                admitted += 1
+        self.idle_propose_ticks = 0 if admitted else self.idle_propose_ticks + 1
         self.last_propose = self.now
+        if self.generic:
+            for dg in self.window:
+                self.known_cmds.update(self._digest_cmds(dg))
+            if len(self.known_cmds) > KNOWN_CMDS_CAP:
+                recent = set()
+                for dg in self.window:
+                    recent.update(self._digest_cmds(dg))
+                self.known_cmds = recent | set(sorted(self.known_cmds - recent)[:max(0, KNOWN_CMDS_CAP - len(recent))])
 
     def _admit_extractor(self, spec):
         if spec["name"] in self.extractors or len(self.extractors) >= MAX_EXTRACTORS:
@@ -824,15 +886,77 @@ class Distiller(Forgetting):
         return True, "revised-contradict"
 
     # ---- the two operations the Stage calls --------------------------------
-    def render(self, task=None):
+    def render(self, task=None, *, max_facts=None, max_tokens=None, exclude_claims=(),
+               include_header=True):
         """Firing-gated manual for the NEXT task. '' if nothing qualifies yet."""
-        lines = [f.injection for f in self.facts.values() if f.injectable()]
-        if not lines:
+        if max_facts is not None and max_facts <= 0:
+            return ""
+        if max_tokens is not None and max_tokens <= 0:
+            return ""
+        mf = self.max_facts if max_facts is None else int(max_facts)
+        mt = self.max_tokens if max_tokens is None else int(max_tokens)
+        excluded = {one_line(c).lower() for c in (exclude_claims or ()) if c}
+        cands = [f for f in self.facts.values()
+                 if f.injectable() and one_line(f.injection).lower() not in excluded]
+        if not cands:
             return ""
         head = (f"# repo operating manual ({self.repo.split('/')[-1]}) "
                 + ("— learned from earlier sessions in this repository" if self.generic
                    else "— learned from prior tasks in this repo"))
-        return head + "\n" + "\n".join(f"- {l}" for l in lines) + "\n"
+        prefix = (head + "\n") if include_header else ""
+        if mf > 0 or mt > 0 or self.generic:
+            # Select highest-value facts first when capped, then order the selected set stably
+            # by id so identical active sets render byte-identically across sessions.
+            ranked = sorted(cands, key=lambda f: (-f.firing_rate(), -f.life.score(self.now), f.id))
+            chosen = []
+            for f in ranked:
+                if mf > 0 and len(chosen) >= mf:
+                    break
+                trial = sorted(chosen + [f], key=lambda x: x.id)
+                block = prefix + "\n".join(f"- {x.injection}" for x in trial) + "\n"
+                if mt > 0 and len(block) > mt * 4:
+                    continue
+                chosen = trial
+            if not chosen:
+                return ""
+            lines = [f.injection for f in chosen]
+        else:
+            lines = [f.injection for f in cands]
+        return prefix + "\n".join(f"- {l}" for l in lines) + "\n"
+
+    @staticmethod
+    def _digest_cmds(dg):
+        cmds = set(dg.get("cmd_templates") or ())
+        cmds.update(dg.get("check_commands") or ())
+        for fc in dg.get("failed_commands") or ():
+            if isinstance(fc, dict) and fc.get("cmd"):
+                cmds.add(fc["cmd"])
+        return cmds
+
+    def _generic_should_propose(self):
+        """Skip zero-command windows and back off steady-state ticks once nothing new is being
+        admitted, snapping back to `PROPOSE_EVERY` on environment/setup failures or failures in
+        unseen command forms (not routine test assertion failures on known commands)."""
+        since = self.now - self.last_propose
+        new_n = (len(self.window) if self.last_propose < 0
+                 else min(len(self.window), max(0, since)))
+        new_digests = self.window[-new_n:] if new_n else []
+        if not any(dg.get("n_cmds", 0) > 0 for dg in new_digests):
+            return False
+        older = self.window[:-new_n] if 0 < new_n < len(self.window) else []
+        seen_cmds = set(self.known_cmds)
+        for dg in older:
+            seen_cmds.update(self._digest_cmds(dg))
+        has_new_signal = any(
+            dg.get("missing_command") or dg.get("missing_dependency") or dg.get("bad_usage")
+            or any(isinstance(fc, dict) and fc.get("cmd") and fc["cmd"] not in seen_cmds
+                   for fc in (dg.get("failed_commands") or ()))
+            for dg in new_digests
+        )
+        cadence = (PROPOSE_EVERY if has_new_signal
+                   else PROPOSE_EVERY * (1 << min(self.idle_propose_ticks,
+                                                  IDLE_BACKOFF_MAX_SHIFT)))
+        return since >= cadence
 
     def update(self, transcript_path, iid="", resolved=None, edited=None):
         """Fold in the finished task, then advance the clock (may trigger a paid tick)."""
@@ -857,7 +981,10 @@ class Distiller(Forgetting):
         if len(self.window) > WINDOW:
             self.window = self.window[-WINDOW:]
         self.now += 1
-        if self.now - self.last_propose >= PROPOSE_EVERY:
+        if self.generic:
+            if self._generic_should_propose():
+                self._maybe_propose()
+        elif self.now - self.last_propose >= PROPOSE_EVERY:
             self._maybe_propose()
 
     # ---- persistence -------------------------------------------------------
@@ -875,25 +1002,34 @@ class Distiller(Forgetting):
         window = [dict(dg, _cmd_blob=dg.get("_cmd_blob", "")[-BLOB_CAP:],
                        _out_blob=dg.get("_out_blob", "")[-2 * BLOB_CAP:])
                   for dg in self.window[-WINDOW:]]
-        write_json_atomic(self._path(root, self.repo), {
+        doc = {
             "repo": self.repo, "now": self.now, "opt_tokens": self.opt_tokens,
             "last_propose": self.last_propose,
             "extractors": {k: e.to_dict() for k, e in self.extractors.items()},
             "facts": {k: f.to_dict() for k, f in self.facts.items()},
             "forgotten": self.forgotten,
             "window": window,
-            "raw_cmds": [[c for c, _ in cmds] for cmds in self.raw_window[-WINDOW:]]})
+            "raw_cmds": [[c for c, _ in cmds] for cmds in self.raw_window[-WINDOW:]]}
+        if self.idle_propose_ticks:
+            doc["idle_propose_ticks"] = self.idle_propose_ticks
+        if self.known_cmds:
+            doc["known_cmds"] = sorted(self.known_cmds)[:KNOWN_CMDS_CAP]
+        write_json_atomic(self._path(root, self.repo), doc)
 
     @classmethod
-    def load(cls, repo, root, runner=None, model="agent", external_facts=None, vocab=None):
+    def load(cls, repo, root, runner=None, model="agent", external_facts=None, vocab=None,
+             max_facts=None, max_tokens=None):
         p = cls._path(root, repo)
-        self = cls(repo, runner, model, external_facts=external_facts, vocab=vocab)
+        self = cls(repo, runner, model, external_facts=external_facts, vocab=vocab,
+                   max_facts=max_facts, max_tokens=max_tokens)
         if not os.path.exists(p):
             return self
         d = json.load(open(p, encoding="utf-8"))
         self.now = d.get("now", 0)
         self.opt_tokens = d.get("opt_tokens", 0.0)
         self.last_propose = d.get("last_propose", -1)
+        self.idle_propose_ticks = int(d.get("idle_propose_ticks") or 0)
+        self.known_cmds = set(d.get("known_cmds") or ())
         self.extractors = {k: Extractor(v) for k, v in d.get("extractors", {}).items()}
         self.facts = {k: Fact.from_dict(v) for k, v in d.get("facts", {}).items()}
         self.window = list(d.get("window") or [])[-WINDOW:]

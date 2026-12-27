@@ -443,6 +443,10 @@ class TurnGuard:
         self.judge_pending = d.get("judge_pending") or None   # {"id", "since", "segment"}
         self.nudge_ready = d.get("nudge_ready") or None       # a redirect the judge wrote
         self.held = d.get("held") or None     # a decision no hook could say yet: [action, reason]
+        self.last_error_turn = int(d.get("last_error_turn", 0))
+        self.last_green_verify = int(d.get("last_green_verify", 0))
+        self.judge_clear_errors = d.get("judge_clear_errors")
+        self.judge_clear_repeats = d.get("judge_clear_repeats")
 
     def to_dict(self):
         return {"turn_key": self.turn_key, "st": state_to_dict(self.st),
@@ -456,18 +460,23 @@ class TurnGuard:
                 "last_verify": self.last_verify, "last_verify_failed": self.last_verify_failed,
                 "edits": self.edits, "verifications": self.verifications,
                 "judge_pending": self.judge_pending, "nudge_ready": self.nudge_ready,
-                "held": self.held}
+                "held": self.held, "last_error_turn": self.last_error_turn,
+                "last_green_verify": self.last_green_verify,
+                "judge_clear_errors": self.judge_clear_errors,
+                "judge_clear_repeats": self.judge_clear_repeats}
 
     # ---- outcome tracking for the ended-green proxy ----------------------------------
     def _track(self, name, result, exit_code, shell_edits, verifies):
         canon = canon_tool(name)
         if canon in _EDIT:
             self.last_edit = self.cum_turns
+            self.last_green_verify = 0
             self.edits += 1
             return
         if shell_edits:
             # `sed -i ... && pytest`: the edit comes first, so the run verifies it.
             self.last_edit = self.cum_turns - (1 if verifies else 0)
+            self.last_green_verify = 0
             self.edits += 1
         if verifies:
             self.last_verify = self.cum_turns
@@ -476,6 +485,7 @@ class TurnGuard:
                 self.last_verify_failed = exit_code != 0
             else:                         # no status, or one another command gave (a pipe)
                 self.last_verify_failed = bool(ERR_RE.search(result or ""))
+            self.last_green_verify = 0 if self.last_verify_failed else self.st.turns
 
     def resolved_proxy(self, stopped_normally=True):
         """Did this turn END GREEN? The stand-in for the grader the envelope cannot have.
@@ -505,52 +515,84 @@ class TurnGuard:
         return (digest or "").replace(self._NOT_GREEN, self.verification_state())
 
     # ---- the judge, rate-limited with backoff exactly as NudgeGuard._sampled_judge ----
-    def _backoff(self, v):
+    def _backoff(self, v, seen_errors=None, seen_repeats=None):
         if v and v.get("stuck") is False:
             self.judge_gap = min(self.JUDGE_MAX_GAP, self.judge_gap + self.JUDGE_BASE_GAP)
+            self.judge_clear_errors = (self.st.error_outputs if seen_errors is None
+                                       else seen_errors)
+            self.judge_clear_repeats = (self.st.repeated_fail_sigs if seen_repeats is None
+                                        else seen_repeats)
         else:
             self.judge_gap = self.JUDGE_BASE_GAP
 
-    def _sampled(self, judge):
+    def _should_skip_new_judge(self, thr):
+        """In trouble-sign-driven live mode (`gate_over_envelope=False`), skip starting a new
+        paid judge call when there is no fresh failure evidence: either the latest verification
+        passed after the latest edit with no error since, or the judge already cleared this
+        segment as productive and no new error or repeated failure has occurred since."""
+        if thr is None or thr.get("gate_over_envelope", True):
+            return False
+        if (self.last_green_verify > 0
+                and self.last_green_verify >= self.last_error_turn
+                and self.last_verify > self.last_edit
+                and not self.last_verify_failed):
+            return True
+        if (self.judge_clear_errors is not None
+                and self.st.error_outputs <= self.judge_clear_errors
+                and self.st.repeated_fail_sigs <= (self.judge_clear_repeats or 0)):
+            return True
+        return False
+
+    def _sampled(self, judge, thr=None):
         def call(digest):
+            if self._should_skip_new_judge(thr):
+                return None
             if self.st.turns - self.judge_last < self.judge_gap:
                 return None
             self.judge_last = self.st.turns
             self.judge_calls += 1
+            seen_err, seen_rep = self.st.error_outputs, self.st.repeated_fail_sigs
             try:
                 v = judge(self.live_digest(digest))
             except Exception:
                 v = None
             if v:
                 self.judge_tokens += v.get("_tokens") or 0
-            self._backoff(v)
+            self._backoff(v, seen_err, seen_rep)
             return v
         return call
 
-    def _background(self, judge):
+    def _background(self, judge, thr=None):
         """`_sampled` for a judge that runs in the background (`plugin.judge.AsyncJudge`):
         a verdict is taken whenever one has come back, a new job starts under the same rate
         limit, and while one is out the judge answers nothing -- which `assess_abort` reads as
         throttled, the same as a call the rate limit skipped."""
         def call(digest):
+            pending = self.judge_pending
             found, v = judge.poll(self)
             if found:
                 self.judge_pending = None
                 if v:
                     self.nudge_ready = (v.get("_nudge") or "").strip() or None
-                self._backoff(v)
+                seen_err = (pending.get("errors") if isinstance(pending, dict) else None)
+                seen_rep = (pending.get("repeats") if isinstance(pending, dict) else None)
+                self._backoff(v, seen_err, seen_rep)
                 return v or None
             if self.judge_pending:
                 if time.time() - float(self.judge_pending.get("since") or 0) < self.JUDGE_STALE_S:
                     return None
                 self.judge_pending = None                 # its job never answered
+            if self._should_skip_new_judge(thr):
+                return None
             if self.st.turns - self.judge_last < self.judge_gap:
                 return None
             self.judge_last = self.st.turns
             self.judge_calls += 1
             job = judge.start(self, self.live_digest(digest))
             if job:
-                self.judge_pending = {"id": job, "since": time.time(), "segment": self.segment}
+                self.judge_pending = {"id": job, "since": time.time(), "segment": self.segment,
+                                      "errors": self.st.error_outputs,
+                                      "repeats": self.st.repeated_fail_sigs}
             return None
         return call
 
@@ -584,8 +626,11 @@ class TurnGuard:
             elif status == "hidden":
                 exit_code = None
         failed = None if exit_code is None else exit_code != 0
+        errors_before = self.st.error_outputs
         self.st.update(name, args or {}, result or "", failed)
         self.whole.update(name, args or {}, result or "", failed)
+        if self.st.error_outputs > errors_before:
+            self.last_error_turn = self.st.turns
         if verifies and not TEST_RUN_RE.search(cmd):
             # `SpiralState` counts the Python runners its thresholds were tuned on; the turn's
             # other test runs (`npx vitest`, `go test`) are verifications too, in what the
@@ -617,7 +662,8 @@ class TurnGuard:
 
         wired = None
         if judge is not None:
-            wired = self._background(judge) if hasattr(judge, "poll") else self._sampled(judge)
+            wired = (self._background(judge, thr) if hasattr(judge, "poll")
+                     else self._sampled(judge, thr))
         abort, reason = assess_abort(self.st, envelope=envelope, judge=wired, thr=thr)
         if not abort:
             if (thr.get("nudge_on_ambiguous") and reason == "judge-ambiguous-spared"
@@ -667,6 +713,10 @@ class TurnGuard:
         self.judge_gap = self.JUDGE_BASE_GAP
         self.judge_pending = None          # a verdict on the old segment is about the old one
         self.nudge_ready = None
+        self.last_error_turn = 0
+        self.last_green_verify = 0
+        self.judge_clear_errors = None
+        self.judge_clear_repeats = None
 
     def summary(self, stopped_normally=True):
         return {"turn_key": self.turn_key, "tool_calls": self.cum_turns,

@@ -77,7 +77,7 @@ def run_job(ctx, session_id, job_id):
         else sidecall.local_runner("nudge", ctx.config)
     verdict, written = None, None
     if runner is not None:
-        single_pass = (bool(getattr(ctx.config, "loopguard_single_pass", False))
+        single_pass = (bool(getattr(ctx.config, "loopguard_single_pass", True))
                        and writer is not None and not getattr(runner, "local", None)
                        and not getattr(writer, "local", None))
         try:

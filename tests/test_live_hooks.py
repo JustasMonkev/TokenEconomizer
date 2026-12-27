@@ -31,6 +31,7 @@ def env(tmp_path):
     return {"TOKENECONOMIZER_HOME": str(tmp_path / "home"), "TE_FOLD_SYNC": "1",
             # A deny list is written at the fold here; the wait before it has its own tests.
             "TE_TOOLPRUNE_QUIET_MINUTES": "0",
+            "TE_TOOLPRUNE_BATCH_DAYS": "0",
             # Facts are learned here without a model call. Micro-skills is off by default, and
             # its `on` adds the proposer; both have their own tests.
             "TE_MICROSKILLS": "envfacts",
@@ -432,7 +433,7 @@ def _fake_judges(monkeypatch, seen, stuck=True, confidences=(0.95,)):
     from tokeneconomizer.loopguard import judge as reflect
     scores = iter(confidences)
 
-    def judge(digest, runner, model="agent"):
+    def judge(digest, runner, model="agent", with_nudge=False):
         seen.append(digest)
         confidence = next(scores, confidences[-1])
         return {"stuck": stuck, "confidence": confidence, "reason": "loop", "_tokens": 1000.0}
