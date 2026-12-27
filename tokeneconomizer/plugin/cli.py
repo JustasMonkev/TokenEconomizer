@@ -3,6 +3,10 @@
     te status                         what it has learned for this repository, and what it did
     te status --explain               explain the current settings and saved learning state
     te microskills                    the facts it injects, and the ones still forming
+    te microskills forget ID ...      stop injecting the facts with these ids (as listed by
+                                      `te microskills`); they are not learned again
+                                      under that id or from the same evidence
+    te microskills unforget ID ...    bring forgotten facts back, as they were
     te toolprune show                 the proposed deny list, and the evidence behind it
     te toolprune apply [ITEM ...]     write the proposal (or the named items) to the repository's
                                       settings: tools (Claude Code), capabilities (Codex) or
@@ -19,19 +23,25 @@
     te config unset KEY ...           back to the next source down (the global file, then default)
     te repomap [show | refresh]       the repository map (`repomap=on`): what is cached, or
                                       make it now
-    te history import [--dry-run]     Claude Code: fold this repository's sessions from before
-                                      the plugin, from Claude Code's own logs (no model calls,
+    te history import [--dry-run]     fold this repository's sessions from before the plugin,
+                                      from the agent's own logs (no model calls,
                                       no deny list written; only before any session is folded;
                                       with `history_import=on`, the first session start runs
                                       it by itself)
     te history [import --status]      what that import did here
     te repos                          every repository with state here: how it was identified,
-                                      its agents and sessions, the checkouts seen
+                                      its agents and sessions, the checkouts seen, and the
+                                      tools left out of each one's settings
     te repos migrate                  send state recorded under earlier keys where it belongs
                                       now (runs by itself, once, after an upgrade)
     te repos merge KEY [INTO]         merge the state directory KEY into INTO (default: this
                                       repository's), for state whose checkouts are gone
     te doctor                         check the installation
+    te feedback                       feedback for the authors, with a summary of what it did
+                                      here (counts only): in a terminal, three questions, then
+                                      sent if you choose Share; `--send --useful ANSWER
+                                      [--comment-stdin]` sends without asking; otherwise a link
+                                      to the form with everything filled in
     te --host copilot probe           real Copilot sessions in a throwaway repository: does a
                                       learned fact change what the model does, and what does the
                                       deny list save (makes model calls; see plugin/probe.py)
@@ -45,12 +55,14 @@ import argparse
 import glob
 import json
 import os
+import shlex
 import sys
+import textwrap
 import time
 
 from .. import loopguard
-from . import (accounting, denylist, fold, history, hosts, paths, repomap, repos, sidecall,
-               toolcheck)
+from . import (accounting, denylist, feedback, fold, history, hosts, paths, repomap, repos,
+               sidecall, toolcheck)
 from .config import canonical, unset_config, write_config
 from .context import LiveContext
 from .paths import state_root
@@ -215,13 +227,15 @@ def cmd_status(args):
     ledger = accounting.summarize(ctx.store.read_lines("ledger.jsonl"))
     # Sessions imported from the agent's history are counted apart from the plugin's own.
     inj_imported = int(inj.get("imported_sessions", 0) or 0)
+    inj_routed = int(inj.get("routed_sessions", 0) or 0)
     unt_imported = int(unt.get("imported_sessions", 0) or 0)
     out.update({
         "microskills": {"profile": cfg.microskills,
                         "injected_lines": sum(1 for ln in (inj.get("rendered") or "").splitlines()
                                               if ln.startswith("- ")),
                         "sessions_folded": int(inj.get("sessions", 0) or 0) - inj_imported,
-                        "imported_sessions": inj_imported},
+                        "imported_sessions": inj_imported,
+                        "routed_sessions": inj_routed},
         "toolprune": {"mode": cfg.toolprune,
                       "sessions": int(unt.get("sessions", 0) or 0) - unt_imported,
                       "prompts": (int(unt.get("prompts", 0) or 0)
@@ -264,14 +278,19 @@ def cmd_status(args):
           f"{accounting.fmt_tokens(ledger['effective_tokens'])} effective tokens, plugin "
           f"overhead {accounting.fmt_tokens(ledger['overhead_tokens'])} "
           f"({ledger['overhead_frac']:.1%})")
-    hist = history.describe(out["history"])
+    if ledger["fallback_sessions"]:
+        print(f"  pricing      {ledger['fallback_sessions']} of {ledger['priced_sessions']} "
+              "priced sessions use the fallback curve (model not in the price table), so the "
+              "total is approximate")
+    hist = history.describe(out["history"], ctx.host.name)
     if hist:
         print(f"  history      {hist}")
     i = out["microskills"]
     print(f"  microskills  {i['injected_lines']} fact(s) injected at session start "
           f"({i['sessions_folded']} sessions learned from"
           + (f", +{i['imported_sessions']} from earlier history" if i["imported_sessions"]
-             else "") + ")")
+             else "")
+          + (f", +{inj_routed} launched elsewhere" if inj_routed else "") + ")")
     u = out["toolprune"]
     if not denylist.supports(ctx.host.name):
         print("  toolprune    not available on this host")
@@ -290,10 +309,20 @@ def cmd_status(args):
           f"{ledger['turns']} turns")
     for name, why in out.get("explanations", {}).items():
         print(f"  explain      {name}: {why}")
+    if cfg.feedback != "off":
+        cmd = hosts.command_name(ctx.host.name, "feedback")
+        print(f"  feedback     tell us how it went: `{cmd}` asks three quick questions and "
+              f"sends nothing unless you choose Share")
     return 0
 
 
 def cmd_microskills(args):
+    if args.action in ("forget", "unforget"):
+        return _microskills_forget(args)
+    if args.ids:
+        print(f"`microskills {args.action}` takes no ids; did you mean `microskills forget "
+              f"{' '.join(args.ids)}`?")
+        return 2
     ctx = _ctx(args)
     inj = ctx.store.read("injection.json") or {}
     if ctx.config.microskills == "off":
@@ -311,6 +340,55 @@ def cmd_microskills(args):
         for k, v in sorted(rows):
             print(f"  {v.get('state', '?'):9s} fire={v.get('fire', '?'):>5s} "
                   f"{'INJECTED' if v.get('inject') else '        '} {k}")
+    from tokeneconomizer.microskills import forgotten_facts
+    gone = forgotten_facts(ctx.repo.label, os.path.join(ctx.store.base, "mechanisms"))
+    if gone:
+        print("\nforgotten (`microskills unforget ID` brings one back):")
+        for k, claim in sorted(gone.items()):
+            print(f"  {k}" + (f"  ({_short(claim)})" if claim else ""))
+    return 0
+
+
+def _short(text, n=80):
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n - 1] + "\u2026"
+
+
+def _microskills_forget(args):
+    from tokeneconomizer.microskills.lifecycle import NO_RECORD
+    undo = args.action == "unforget"
+    if not args.ids:
+        print(f"`microskills {args.action}` needs the id of at least one fact; "
+              f"`microskills` lists them")
+        return 2
+    ctx = _ctx(args)
+    refused = _refuse_unwritable(ctx.root)
+    if refused:
+        return refused
+    try:
+        done = fold.forget_microskills(ctx, args.ids, undo=undo)
+    except KeyError as e:
+        unknown = e.args[0] if e.args and isinstance(e.args[0], list) else list(e.args)
+        print(f"not changed: no learned fact here has the id {', '.join(unknown)} "
+              f"({ctx.host.name}, {ctx.repo.label}); `microskills` lists the ids")
+        return 1
+    except fold.Busy as e:
+        print(f"not changed: {e}; try again in a moment")
+        return 1
+    for fid, changed, claim in done:
+        if changed == NO_RECORD:
+            print(f"no longer forgotten, but nothing to bring back: {fid} had no saved record; "
+                  f"a later fold may learn it again")
+            continue
+        what = (("brought back" if changed else "not forgotten, nothing to bring back") if undo
+                else ("forgotten" if changed else "already forgotten"))
+        print(f"{what}: {fid}" + (f"  ({_short(claim)})" if claim else ""))
+    if any(changed for _, changed, _ in done):
+        print("from the next session, " + (
+            "these facts are kept and injected under the same rules as any other fact" if undo
+            else "these facts are not injected, and are not learned again under the same id "
+                 "or from the same evidence "
+                 "(`microskills unforget ID` undoes this)"))
     return 0
 
 
@@ -419,7 +497,7 @@ def _proposal(ctx, unt):
     repository share its evidence, and one of them may have applied the list before another."""
     mine = set(denylist.applied_for(ctx.store, ctx.repo.root, ctx.host.name))
     mine |= set(denylist.kept_for(ctx.store, ctx.repo.root, ctx.host.name))
-    return [t for t in unt.get("proposal", []) if t not in mine]
+    return fold.unprotected(ctx, [t for t in unt.get("proposal", []) if t not in mine])
 
 
 def cmd_toolprune(args):
@@ -552,6 +630,90 @@ def _rtk_hook():
     return found
 
 
+# ---- feedback ------------------------------------------------------------------------------
+def _choose(prompt, choices):
+    """One answer from a person at a terminal: a key of `choices`, or None for none."""
+    keys = list(choices)
+    for i, k in enumerate(keys, 1):
+        print(f"  {i}) {choices[k]}")
+    try:
+        got = input(prompt).strip()
+    except EOFError:
+        return None
+    return keys[int(got) - 1] if got.isdigit() and 1 <= int(got) <= len(keys) else None
+
+
+def _feedback_questions():
+    """The agent's three questions, asked in the terminal: (share, useful, comment)."""
+    share = _choose("Share this summary, with your answers, with the TokenEconomizer authors? ",
+                    {"share": "Share", "later": "Not now", "never": "Don't ask again"})
+    if share != "share":
+        return share, None, None
+    print()
+    useful = _choose("Is TokenEconomizer genuinely useful? ", feedback.USEFUL)
+    try:
+        comment = input(f"\n{feedback.COMMENT_Q}\n(Enter for none) ").strip()
+    except EOFError:
+        comment = ""
+    return share, useful, comment or None
+
+
+def cmd_feedback(args):
+    ctx = _ctx(args)
+    fields = feedback.summary(ctx)
+    line = feedback.summary_line(fields)
+    useful, send = args.useful, args.send
+    comment = (sys.stdin.read().strip() or None) if args.comment_stdin else None
+    asked = (not args.json and not useful and not send and not args.comment_stdin
+             and sys.stdin.isatty() and sys.stdout.isatty())
+    if not args.json:
+        print("TokenEconomizer feedback, with this summary of what the plugin did in this\n"
+              "repository: counts only, no repository name, path, command, fact or tool name.\n")
+        print(textwrap.fill(line, width=96, initial_indent="  ", subsequent_indent="  ",
+                            break_on_hyphens=False) + "\n")
+    if asked:                            # a person at a terminal: the agent's questions, here
+        share, useful, comment = _feedback_questions()
+        if share == "never":
+            write_config(os.path.join(ctx.root, "config.json"), {"feedback": "off"})
+            print("\nThe plugin will not ask again (feedback=off, in every repository).")
+            return 0
+        if share != "share" or not useful:
+            print("\nNothing sent.")
+            return 0
+        send = True
+    url = feedback.form_url(line, useful, comment)
+    sent, why = feedback.send(line, useful, comment) if send and useful else (False, "")
+    if send and not useful:
+        why = "--send needs --useful"
+    opened = False if sent or args.json or args.no_open else feedback.open_in_browser(url)
+    # Given, so the plugin stops asking: once sent, or once a person has the form open to
+    # submit (asked for, or opened after a failed send). Reading the summary as JSON, or a send
+    # that failed with only a link printed, gives nothing: the answers never arrived.
+    if sent or (not args.json and (opened or not send)):
+        try:
+            feedback.record_given(ctx.root)
+        except OSError:
+            pass    # a read-only state root (Codex's sandbox): the answers matter, not the record
+    if args.json:
+        print(json.dumps({"summary": line, "fields": fields, "useful": useful,
+                          "comment": comment, "sent": sent, "url": url}, indent=2))
+        return 0 if sent or not send else 1
+    if sent:
+        print("Sent to the TokenEconomizer authors" + (f", with your answer \""
+              f"{feedback.USEFUL[useful]}\"" if useful else "")
+              + (" and your comment" if comment else "") + ". Thank you.")
+        return 0
+    if send:
+        print(f"Not sent ({why}). The form, with your answers filled in, to submit yourself:")
+    elif useful:
+        print(f"Your answer, filled in too: {feedback.USEFUL[useful]}. Nothing is sent unless "
+              f"you submit the form:")
+    else:
+        print("Nothing is sent unless you submit the form. Edit or delete anything there:")
+    print(("(opened in your browser)\n" if opened else "") + url)
+    return 1 if send else 0
+
+
 # ---- config / doctor / fold ----------------------------------------------------------------
 def _config_view(cfg):
     """The settings as a person reads them: each mechanism on or off, its settings, and the
@@ -562,6 +724,7 @@ def _config_view(cfg):
         "enabled": d.pop("enabled"),
         "microskills": {"state": "off" if cfg.microskills == "off" else "on",
                         "microskills": d.pop("microskills"),
+                        "microskills_repo_scope": d.pop("microskills_repo_scope"),
                         "microskills_max_facts": d.pop("microskills_max_facts"),
                         "microskills_max_tokens": d.pop("microskills_max_tokens"),
                         "microskills_propose_every": d.pop("microskills_propose_every")},
@@ -576,6 +739,7 @@ def _config_view(cfg):
             "state": "off" if cfg.loopguard == "off" else "on",
             "loopguard": d.pop("loopguard"), "loopguard_aggr": d.pop("loopguard_aggr"),
             "loopguard_nudges": d.pop("loopguard_nudges"),
+            "loopguard_single_pass": d.pop("loopguard_single_pass"),
             "thresholds": loopguard.base_thresholds(cfg.loopguard_aggr, pinned),
             "pinned": sorted(pinned)},
         "history": {"state": "on" if cfg.history_import else "off",
@@ -583,6 +747,8 @@ def _config_view(cfg):
                     "history_max_sessions": d.pop("history_max_sessions"),
                     "history_days": d.pop("history_days"),
                     "history_dirs": d.pop("history_dirs")},
+        "droid": {"state": "on" if cfg.droid_sidecall else "off",
+                  "droid_sidecall": d.pop("droid_sidecall")},
         "other": d,
         "warnings": cfg.warnings,
     }
@@ -621,9 +787,10 @@ def cmd_config(args):
         print(f"rejected: {e}")
         return 2
     print(f"{path}: {json.dumps(cur, sort_keys=True)}")
-    print("applies from the next hook call; a new fact-size cap applies once the next session "
-          "has been folded")
-    if {canonical(k) for k in updates} & {"microskills", "loopguard"} and sidecall.resume(
+    caps = {canonical(k) for k in updates} & {"microskills_max_facts", "microskills_max_tokens"}
+    print("applies from the next hook call" + ("; a new fact-size cap applies once the next "
+                                               "session has been folded" if caps else ""))
+    if {canonical(k) for k in updates} & {"microskills", "loopguard", "droid_sidecall"} and sidecall.resume(
             ctx.host.name, ctx.root):
         print(f"the plugin's model calls through `{sidecall.call_name(ctx.host.name)}` will be "
               f"tried again")
@@ -654,7 +821,7 @@ def _print_history(ctx, doc):
         print(f"no import of earlier sessions recorded for {ctx.repo.label}"
               + ("" if ctx.config.history_import else " (history_import is off)"))
         return
-    print(f"{ctx.repo.label}: {history.describe(doc) or doc.get('state')}")
+    print(f"{ctx.repo.label}: {history.describe(doc, ctx.host.name) or doc.get('state')}")
     skipped = doc.get("skipped") if isinstance(doc.get("skipped"), dict) else {}
     if doc.get("over_limit"):
         skipped = dict(skipped, older_than_the_newest=doc["over_limit"])
@@ -663,13 +830,13 @@ def _print_history(ctx, doc):
 
 
 def cmd_history(args):
-    """`te history [import]`: a repository's sessions from before the plugin (Claude Code)."""
+    """`te history [import]`: a repository's sessions from before the plugin."""
     ctx = _ctx(args)
     if args.action == "status" or args.status:
         _print_history(ctx, history.summary(ctx))
         return 0
     if not ctx.host.keeps_history:
-        print(f"{ctx.host.name}: no session history the plugin reads (Claude Code only)")
+        print(f"{ctx.host.name}: no session history the plugin reads")
         return 1
     if args.dry_run:
         p = history.plan(ctx)
@@ -689,7 +856,10 @@ def cmd_history(args):
     res = history.run(ctx, auto=args.auto, log=lambda line: print(line, flush=True))
     if args.auto:
         return 0
-    if res["state"] in ("refused", "skipped", "busy"):
+    if res["state"] in ("refused", "skipped", "busy", "error"):
+        # "error" is a fatal error inside the import: `run` recorded the reason
+        # and left no `imported` count, so it is reported like the other
+        # failure states rather than read as one.
         print(f"not imported: {res['reason']}")
         return 1
     print(f"imported {res['imported']} earlier session(s) of {ctx.repo.label}"
@@ -739,6 +909,13 @@ def cmd_repos(args):
         if not args.keys or len(args.keys) > 2:
             print("usage: te repos merge KEY [INTO] (keys as `te repos` lists them)")
             return 2
+        # A key names one directory in `repos/`: `.`, `""` or a path would name `repos/`
+        # itself, or somewhere else, and the merge would set all of it aside.
+        bad = [k for k in args.keys if k in ("", ".", "..") or os.path.basename(k) != k
+               or "/" in k or "\\" in k]
+        if bad:
+            print(f"not a state directory key: {bad[0]!r} (keys as `te repos` lists them)")
+            return 2
         src = args.keys[0]
         if not os.path.isdir(os.path.join(repos.repos_dir(root), src)):
             print(f"no state directory {src!r} in {repos.repos_dir(root)}")
@@ -782,8 +959,15 @@ def cmd_repos(args):
         elif row["cwds"]:
             print("  ran in       " + ", ".join(row["cwds"][:3])
                   + (f" (+{len(row['cwds']) - 3})" if len(row["cwds"]) > 3 else ""))
+        for h, by_path in sorted(row["pruned"].items()):
+            for path, n in by_path.items():
+                print(f"  left out     {h} {n} {denylist.unit(h, plural=n != 1)}"
+                      + (f" in {path}" if path else ""))
         for n in row["notes"]:
             print(f"  note         {n}")
+    if any(row["pruned"] for row in rows):
+        print("\n`te toolprune show` in a checkout lists what was left out there, and "
+              "`te toolprune restore` gives it back")
     if merged:
         print(f"\n{merged} earlier state director{'y' if merged == 1 else 'ies'} merged into "
               f"the above, kept under {os.path.join(root, 'merged')}")
@@ -813,25 +997,28 @@ def cmd_doctor(args):
         ok = False
     import shutil as _sh
     # Only the agents installed here: a Codex-only machine has no Claude Code catalog to probe.
-    agents = [h for h in ("antigravity", "claude", "codex", "copilot", "grok", "hermes", "opencode",
-                          "pi")
+    agents = [h for h in ("antigravity", "claude", "codex", "copilot", "droid", "dsh", "grok",
+                          "hermes", "opencode", "pi")
               if _sh.which(sidecall.claude_cli() if h == "claude" else
                            sidecall.hermes_cli() if h == "hermes" else
                            "agy" if h == "antigravity" else h)]
     print("agents      " + (', '.join(agents) or 'none of antigravity (agy), claude, codex, '
-                             'copilot, grok, hermes, opencode, pi on PATH'))
+                             'copilot, droid, dsh, grok, hermes, opencode, pi on PATH'))
+    ctx = _ctx(args)          # the per-agent lines below read the settings in effect
     for h in agents:
         pause = sidecall.paused(h, root)
         if pause:
             print(f"{h:11s} model calls paused since "
                   f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(pause['at']))}: "
-                  f"`{sidecall.call_name(h)}` said it is not signed in; "
+                  f"`{sidecall.call_name(h)}` said it is not signed in"
+                  + (" (or its model's provider comes from an extension the calls do not load: "
+                     "`pi_extensions`, `pi_cli`)" if h == "pi" else "") + "; "
                   f"`config set microskills=on` (or `loopguard=on`) tries again")
     if "claude" in agents:
         cat = os.path.join(root, "hosts", "claude", "catalog.json")
         print(f"claude      catalog {'present' if os.path.exists(cat) else 'not probed'}")
     if "codex" in agents:
-        trusted = denylist.codex_project_trusted(args.cwd)
+        trusted = denylist.codex_project_trusted(ctx.repo.root)
         if trusted is not None:
             print(f"codex       this project is {'trusted' if trusted else 'NOT trusted'} "
                   f"(an untrusted project's .codex/config.toml is ignored)")
@@ -853,6 +1040,22 @@ def cmd_doctor(args):
         if ctrust is not None:
             print(f"copilot     this folder is {'trusted' if ctrust else 'NOT trusted'} (an "
                   f"untrusted folder's .github/copilot settings are ignored)")
+    if "droid" in agents:
+        sessions = os.environ.get("DROID_SESSIONS_DIR") or os.path.join(
+            os.path.expanduser("~"), ".factory", "sessions")
+        if getattr(ctx.config, "droid_sidecall", False):
+            side = "on (the `droid_sidecall` setting)"
+        elif sidecall.droid_enabled():
+            side = "on (TE_DROID_SIDECALL=1)"
+        else:
+            side = ("off (set `droid_sidecall=on` or TE_DROID_SIDECALL=1 to try them)")
+        print(f"droid       sessions {sessions}; side calls {side}; tool pruning is not "
+              f"available in the TUI")
+    if "dsh" in agents:
+        side = ("on (TE_DSH_SIDECALL=1)" if sidecall.dsh_enabled()
+                else "off (set TE_DSH_SIDECALL=1 to try them)")
+        print(f"dsh         side calls {side}; the plugin is installed per profile with "
+              f"`dsh plugin --profile <name> add link:<plugin>/dsh`")
     if "hermes" in agents:
         link = os.path.join(sidecall.hermes_home(), "plugins", "tokeneconomizer")
         print(f"hermes      plugin {'linked at ' + link if os.path.exists(link) else 'not in ' + link}"
@@ -866,7 +1069,6 @@ def cmd_doctor(args):
             pkgs = []
         mine = [p for p in pkgs if "tokeneconomizer" in json.dumps(p).lower()]
         print(f"pi          package {'installed: ' + str(mine[0]) if mine else 'not in ' + settings}")
-    ctx = _ctx(args)
     print(f"repository  {ctx.repo.root}: {repos.describe(ctx.repo)}; state {ctx.repo.key}")
     home_git = os.path.join(paths.home_dir(), ".git")
     for path in repos.ignored_git_entries(args.cwd):
@@ -916,7 +1118,12 @@ def build_parser():
     p.add_argument("--explain", action="store_true",
                    help="briefly explain current settings and saved state (no model calls)")
     p.set_defaults(fn=cmd_status)
-    add("microskills", "facts").set_defaults(fn=cmd_microskills)
+    p = add("microskills", "facts")
+    p.add_argument("action", nargs="?", default="show", choices=("show", "forget", "unforget"),
+                   help="show the facts (default); forget: stop injecting them and never learn "
+                        "them again; unforget: bring forgotten facts back")
+    p.add_argument("ids", nargs="*", metavar="ID", help="fact ids, as `te microskills` lists them")
+    p.set_defaults(fn=cmd_microskills)
     p = add("toolprune", "untool")
     p.add_argument("action", nargs="?", default="show",
                    choices=("show", "apply", "restore", "refresh-catalog", "measure",
@@ -937,6 +1144,17 @@ def build_parser():
     p.add_argument("--job", required=True)
     p.set_defaults(fn=cmd_judge)
     add("doctor").set_defaults(fn=cmd_doctor)
+    p = add("feedback")
+    p.add_argument("--useful", choices=sorted(feedback.USEFUL),
+                   help="your answer to \"Is TokenEconomizer genuinely useful?\"")
+    p.add_argument("--comment-stdin", action="store_true",
+                   help="your comment for the authors, read from standard input")
+    p.add_argument("--send", action="store_true",
+                   help="send the summary and your answers (needs --useful); without it, a "
+                        "link to the form with them filled in")
+    p.add_argument("--no-open", action="store_true", help="print the link, open no browser")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_feedback)
     p = add("repos")
     p.add_argument("action", nargs="?", default="list", choices=("list", "migrate", "merge"))
     p.add_argument("keys", nargs="*")
@@ -978,7 +1196,35 @@ def _recent_host(cwd):
     return max(seen, key=seen.get) if seen else None
 
 
+def _split_argline(line):
+    """Split on whitespace and quotes as a POSIX shell would, but keep a backslash as typed:
+    on Windows `C:\\Python312\\python.exe` is a path, not two escapes. An unclosed quote
+    raises ValueError."""
+    lex = shlex.shlex(line, posix=True)
+    lex.whitespace_split = True
+    lex.escape = ""
+    lex.commenters = ""
+    return list(lex)
+
+
+def _expand_argline(argv):
+    """`--argline TEXT` stands for TEXT split by `_split_argline`: a host's slash command
+    (Pi's `/te ...`) hands over the line as typed, and a fact id may hold spaces and quotes."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for i, a in enumerate(argv):
+        if a == "--argline" and i + 1 < len(argv):
+            return argv[:i] + _split_argline(argv[i + 1]) + argv[i + 2:]
+        if a.startswith("--argline="):
+            return argv[:i] + _split_argline(a.split("=", 1)[1]) + argv[i + 1:]
+    return argv
+
+
 def main(argv=None):
+    try:
+        argv = _expand_argline(argv)
+    except ValueError as e:
+        print(f"te: could not read the arguments: {e}")
+        return 2
     args = build_parser().parse_args(argv)
     if args.host is None:
         args.host = hosts.default_host(recent=_recent_host(args.cwd))

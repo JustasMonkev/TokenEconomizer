@@ -41,7 +41,7 @@ import re
 from collections import Counter
 
 from ..names import repo_filename
-from .lifecycle import Lifecycle
+from .lifecycle import Forgetting, Lifecycle, write_json_atomic
 from .observe import (DEFAULT_VOCAB, NETWORK_ERRORS, form_failed, form_worked, is_bare,
                       label_rule, observe_task)
 
@@ -183,8 +183,8 @@ def typed_ok(o):
     return form_worked(o) and not o.env
 
 
-_RUN_WORDS = frozenset({"run", "npx", "uv", "uvx", "pipx", "poetry", "pipenv", "conda", "-m",
-                        "python", "python3"})
+_RUN_WORDS = frozenset({"run", "exec", "npx", "uv", "uvx", "pipx", "poetry", "pipenv", "conda",
+                        "micromamba", "pixi", "-m", "python", "python3"})
 
 
 def _repairs(form, a_form, intent):
@@ -243,7 +243,7 @@ def lint_ok(text):
 # --------------------------------------------------------------------------------------
 # the distiller
 # --------------------------------------------------------------------------------------
-class EnvFactsDistiller:
+class EnvFactsDistiller(Forgetting):
     """Learns and injects environment facts over a repository's task stream.
 
     Interface parity with `injection.Distiller`, so `PrefixStage` drives both the same way:
@@ -256,6 +256,8 @@ class EnvFactsDistiller:
     on top is told not to restate. `max_facts` / `max_tokens` cap the rendered block
     (default MAX_FACTS / MAX_TOKENS).
     """
+    FACT_CLS = EnvFact
+
     def __init__(self, repo, runner=None, model="agent", vocab=None, max_facts=None,
                  max_tokens=None):
         self.max_facts = int(max_facts or MAX_FACTS)
@@ -263,7 +265,9 @@ class EnvFactsDistiller:
         self.repo = repo
         self.vocab = vocab or DEFAULT_VOCAB
         self.now = 0
+        self.routed_sessions = set()
         self.facts = {}                 # id -> EnvFact
+        self.forgotten = {}             # id -> {claim, record}: never learned again
         self.opt_tokens = 0.0           # invariant: LLM-free
         self.last_injected = set()      # fact ids rendered for the task now running
         self.last_digest = None         # the most recent per-task verdicts (telemetry)
@@ -337,9 +341,9 @@ class EnvFactsDistiller:
         return lines
 
     # ---- update --------------------------------------------------------------------
-    def update(self, transcript_path, iid="", resolved=None, edited=None):
+    def update(self, transcript_path, iid="", resolved=None, edited=None, root=None):
         try:
-            digest = observe_task(transcript_path, self.vocab)
+            digest = observe_task(transcript_path, self.vocab, root=root)
         except Exception:
             self.now += 1
             self.last_injected = set()
@@ -379,9 +383,11 @@ class EnvFactsDistiller:
             # A session is one piece of evidence per form: every form that worked as typed adds
             # one, and a known working form that failed as typed (and never worked) takes one
             # back -- so one messy session cannot outvote several clean ones, and a form that
-            # stops working here stops being named.
-            ok = {o.form for o in seq if typed_ok(o)}
-            failed = {o.form for o in seq if form_failed(o) and not o.env} - ok
+            # stops working here stops being named. The forms are taken in the order they ran:
+            # `working_form` breaks a tie by which form was counted first, and a set's order
+            # would leave that to the hash seed, so two runs would name different forms.
+            ok = list(dict.fromkeys(o.form for o in seq if typed_ok(o)))
+            failed = {o.form for o in seq if form_failed(o) and not o.env} - set(ok)
             for f in self.facts.values():
                 if f.family != "form_repair" or f.params["intent"] != intent:
                     continue
@@ -577,8 +583,16 @@ class EnvFactsDistiller:
 
         self.last_digest = {"iid": iid, "resolved": resolved, "injected": sorted(injected),
                             "verdicts": verdicts, "n_calls": digest["n_calls"]}
+        self.drop_forgotten()
         self.last_injected = set()
         self.now += 1
+
+    def update_routed(self, transcript_path, origin, iid, root):
+        """A fold retried in the launch repository must not count twice here."""
+        key = f"{origin}/{iid}"
+        if key not in self.routed_sessions:
+            self.update(transcript_path, iid=iid, root=root)
+            self.routed_sessions.add(key)
 
     # ---- persistence -------------------------------------------------------------
     @staticmethod
@@ -588,10 +602,13 @@ class EnvFactsDistiller:
         return os.path.join(d, repo_filename(repo) + ".json")
 
     def save(self, root):
-        with open(self._path(root, self.repo), "w", encoding="utf-8") as fh:
-            json.dump({"repo": self.repo, "now": self.now, "opt_tokens": 0.0,
-                       "vocab": self.vocab.name,
-                       "facts": {k: f.to_dict() for k, f in self.facts.items()}}, fh, indent=2)
+        doc = {
+            "repo": self.repo, "now": self.now, "opt_tokens": 0.0, "vocab": self.vocab.name,
+            "facts": {k: f.to_dict() for k, f in self.facts.items()},
+            "forgotten": self.forgotten}
+        if self.routed_sessions:
+            doc["routed_sessions"] = sorted(self.routed_sessions)
+        write_json_atomic(self._path(root, self.repo), doc)
 
     @classmethod
     def load(cls, repo, root, runner=None, model="agent", vocab=None, max_facts=None,
@@ -603,7 +620,10 @@ class EnvFactsDistiller:
         with open(p, encoding="utf-8") as fh:
             d = json.load(fh)
         self.now = d.get("now", 0)
+        self.routed_sessions = set(d.get("routed_sessions") or ())
         self.facts = {k: EnvFact.from_dict(v) for k, v in d.get("facts", {}).items()}
+        self.forgotten = dict(d.get("forgotten") or {})
+        self.drop_forgotten()
         return self
 
     # ---- telemetry ---------------------------------------------------------------

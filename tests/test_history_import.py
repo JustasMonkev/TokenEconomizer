@@ -75,7 +75,7 @@ def looked(repo):
 
 
 def history_log(claude_home, cwd, sid, prompts, age_s=3600, folder=None, entrypoint="cli",
-                deferred=(), interrupted=False):
+                deferred=(), interrupted=False, tool_cwds=()):
     """A finished session's log where Claude Code keeps it, last written `age_s` ago. The
     person interrupts the prompts at the indices `interrupted` names (True: the last one)."""
     cut = {len(prompts) - 1} if interrupted is True else set(interrupted or ())
@@ -96,7 +96,12 @@ def history_log(claude_home, cwd, sid, prompts, age_s=3600, folder=None, entrypo
                           message={"role": "user", "content": text}))
         for name, inp, result, is_error in calls:
             n += 1
-            lines.append(dict(base, type="assistant", timestamp=_iso(t), message={
+            call_base = dict(base)
+            if n <= len(tool_cwds):
+                call_base.pop("cwd")
+                if tool_cwds[n - 1] is not None:
+                    call_base["cwd"] = str(tool_cwds[n - 1])
+            lines.append(dict(call_base, type="assistant", timestamp=_iso(t), message={
                 "id": f"msg_{sid}_{n}", "model": "claude-opus-5-5", "role": "assistant",
                 "usage": {"input_tokens": 10, "cache_read_input_tokens": 1000,
                           "cache_creation_input_tokens": 100, "output_tokens": 50},
@@ -133,6 +138,91 @@ def live_session(ctx, sid, transcript, started=None):
     ctx.store.write(os.path.join("sessions", f"{sid}.json"), {
         "session_id": sid, "host": "claude", "started": started or now, "ended": now,
         "cwd": ctx.repo.root, "transcript": transcript, "turns": []})
+
+
+@pytest.mark.parametrize("mode", ["live", "import", "default"])
+def test_microskills_scope_tool_calls(env, repo, claude_home, tmp_path, mode, monkeypatch):
+    other = tmp_path / "other repo"
+    git_dir = other / ".git"
+    worktree_git_dir = git_dir / "worktrees" / "task"
+    worktree_git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n")
+    (worktree_git_dir / "commondir").write_text("../..\n")
+    checkout = tmp_path / "other worktree"
+    checkout.mkdir()
+    (checkout / ".git").write_text(f"gitdir: {worktree_git_dir}\n")
+    assert repo_identity(str(other), env).key == repo_identity(str(checkout), env).key
+    if mode != "default":
+        env["TE_MICROSKILLS_REPO_SCOPE"] = "on"
+    env["TE_TOOLPRUNE"] = "off"
+    ctx = ctx_for(env, repo)
+    for i, cwd in enumerate((other, checkout, repo, checkout)):
+        sid = f"scoped-{i}"
+        prefix = f'cd "{checkout}" && ' if i == 2 else ""
+        path = history_log(claude_home, repo, sid, [("run tests", [
+            ("Bash", {"command": "ls"}, "src", False),
+            ("Bash", {"command": prefix + "pytest -q"},
+             "Exit code 127\nbash: pytest: command not found", True),
+            ("Bash", {"command": prefix + "python -m pytest -q"}, "1 passed in 0.1s", False),
+        ])], tool_cwds=(None, cwd, cwd))
+        if mode != "import":
+            live_session(ctx, sid, path)
+            if mode == "live" and i == 0:
+                def interrupt(*args, **kwargs):
+                    if kwargs.get("routed_from") is None:
+                        raise fold.Busy("launch fold interrupted")
+                    return learn(*args, **kwargs)
+
+                learn = fold._fold_microskills
+                with monkeypatch.context() as patch:
+                    patch.setattr(fold, "_fold_microskills", interrupt)
+                    assert fold.fold_session(ctx, sid) is None
+            assert fold.fold_session(ctx, sid)
+    if mode == "import":
+        assert history.run(ctx)["imported"] == 4
+
+    launch_state = ctx.store.read("injection.json")
+    other_state = ctx_for(env, str(other)).store.read("injection.json")
+    assert launch_state["sessions"] == 4
+    if mode == "default":
+        assert CLAIM in launch_state["rendered"]
+        assert other_state is None
+    else:
+        assert CLAIM not in launch_state["rendered"]
+        assert launch_state["facts"]["_task"]["n_calls"] == 1
+        assert CLAIM in other_state["rendered"]
+        assert other_state["sessions"] == 0
+        assert other_state["routed_sessions"] == 4
+        assert other_state["facts"]["_task"]["n_calls"] == 2
+        assert other_state["facts"]["form_repair:run_tests:pytest"]["fire"] == "4/4"
+
+
+def test_a_busy_repository_does_not_stop_a_scoped_import(env, repo, claude_home, tmp_path,
+                                                          monkeypatch):
+    """The import reads a session once: a fold holding another repository's micro-skills costs
+    that repository the session's calls there, not the whole session."""
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    (other / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    env["TE_MICROSKILLS_REPO_SCOPE"] = "on"
+    env["TE_TOOLPRUNE"] = "off"
+    ctx = ctx_for(env, repo)
+    for i in range(2):
+        history_log(claude_home, repo, f"busy-{i}", [("run tests", [
+            ("Bash", {"command": "ls"}, "src", False),
+            ("Bash", {"command": "python -m pytest -q"}, "1 passed in 0.1s", False),
+        ])], tool_cwds=(None, other))
+    monkeypatch.setattr(fold, "FOLD_LOCK_WAIT_S", 0.2)
+    other_ctx = ctx_for(env, str(other))
+    with other_ctx.store.locked("mechanisms") as got:
+        assert got
+        assert history.run(ctx)["imported"] == 2
+    assert ctx.store.read("injection.json")["sessions"] == 2
+    assert other_ctx.store.read("injection.json") is None
+    with open(os.path.join(ctx.root, "errors.log"), encoding="utf-8") as fh:
+        log = fh.read()
+    assert log.count("micro-skills for other were busy") == 2
+    assert "Traceback" not in log
 
 
 def start_hook(env, repo, sid, tmp_path):
@@ -803,6 +893,24 @@ def test_te_history_dry_run_writes_nothing(env, repo, claude_home, monkeypatch, 
     assert cli.main(["--cwd", repo, "--host", "claude", "history", "import", "--status"]) == 0
     assert "read 1 earlier session(s)" in capsys.readouterr().out
     assert cli.main(["--cwd", repo, "--host", "claude", "history", "import"]) == 1
+
+
+def test_a_failed_import_by_hand_says_why_and_fails_without_an_unhandled_error(
+        env, repo, claude_home, monkeypatch, capsys):
+    """A fatal error inside the import leaves `run` a reason and no `imported`
+    count. Reading the count raised `KeyError('imported')`; the reason is printed
+    instead and the command fails."""
+    history_log(claude_home, repo, "old0", trap(repo, 0))
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    def broken(*a, **k):
+        raise RuntimeError("unreadable history")
+    monkeypatch.setattr(history, "plan", broken)
+    assert cli.main(["--cwd", repo, "--host", "claude", "history", "import"]) == 1
+    out = capsys.readouterr().out
+    assert "not imported: the import failed (see errors.log)" in out
+    assert "imported 0 earlier session(s)" not in out
 
 
 def test_no_hook_reads_history_on_another_agent(env, repo, claude_home, tmp_path):

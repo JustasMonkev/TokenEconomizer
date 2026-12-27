@@ -108,7 +108,9 @@ def test_lean_call_preserves_routing_and_uses_only_temporary_overrides(monkeypat
 @pytest.mark.parametrize("supported,validation", [(False, 0), (True, 1)])
 def test_unsupported_cli_falls_back_before_the_single_model_call(monkeypatch, supported, validation):
     calls = _cli(monkeypatch, supported=supported, validation=validation)
-    assert sidecall.codex_call("Reply OK", model="gpt-6.1-sol") == ("OK", 3100)
+    # Codex's output_tokens already includes reasoning_output_tokens:
+    # 1000*1 + 2000*0.05 + 400*1.25 + 200*5 = 2600.
+    assert sidecall.codex_call("Reply OK", model="gpt-6.1-sol") == ("OK", 2600)
     command = next(cmd for cmd, _ in calls if cmd[1] == "exec")
     assert _overrides(command) == []
     assert command[command.index("-m") + 1] == "gpt-6.1-sol"
@@ -117,7 +119,7 @@ def test_unsupported_cli_falls_back_before_the_single_model_call(monkeypatch, su
 
 def test_lean_call_prices_all_reported_usage_buckets(monkeypatch):
     _cli(monkeypatch)
-    assert sidecall.codex_call("Reply OK", model="gpt-6.1-sol") == ("OK", 3100)
+    assert sidecall.codex_call("Reply OK", model="gpt-6.1-sol") == ("OK", 2600)
 
 
 def test_a_server_name_that_is_no_bare_key_stays_on_and_the_rest_stay_lean(monkeypatch):

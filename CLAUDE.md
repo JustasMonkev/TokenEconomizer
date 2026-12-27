@@ -1,8 +1,8 @@
 # TokenEconomizer
 
 A plugin for Claude Code, Codex, the Copilot CLI and Pi (experimentally opencode, Cursor, Grok Build,
-Hermes Agent and the Antigravity CLI) that reads finished sessions and changes what later sessions
-in the same repository pay for: micro-skills, tool pruning, and a loop guard.
+Hermes Agent, the Antigravity CLI, Factory Droid and DeepSeek Harness) that reads finished sessions and changes what
+later sessions in the same repository pay for: micro-skills, tool pruning, and a loop guard.
 See `README.md` for the overview and the method, `docs/PLUGIN.md` for the design and the verified
 agent behavior, and `docs/ARCHITECTURE.md` for how the package fits together.
 
@@ -12,7 +12,7 @@ agent behavior, and `docs/ARCHITECTURE.md` for how the package fits together.
   - `toolprune/` — unused-tool evidence and the deny-list proposal; Codex capability packages
   - `loopguard/` — the per-call failure-loop guard and its per-repository envelope
   - `trace/` — each agent's session-log format (Claude Code, Codex, Copilot CLI, Pi, opencode,
-    Cursor, Grok Build, Hermes Agent, Antigravity CLI)
+    Cursor, Grok Build, Hermes Agent, Antigravity CLI, Factory Droid, dsh)
   - `plugin/` — the runtime: hook dispatch, per-repository state, settings, the `te` CLI
   - `config.py`, `ledger.py`, `pricing.py`, `domain.py`, `stage.py` — shared by all three
 - `plugin/` — the installable plugin directory: manifests per agent, hook files, launchers
@@ -20,7 +20,9 @@ agent behavior, and `docs/ARCHITECTURE.md` for how the package fits together.
   and Copilot manifests, since Codex would turn a `commands/` folder into duplicate skills), Codex
   skills (`codex-skills/`, Codex having no plugin slash commands), the Pi extension, the opencode
   plugin (`opencode/`, one file whose default export serves 1.x via `server` and 2.x via
-  `setup`) and the Hermes plugin; `lib/` links the package
+  `setup`), the Hermes plugin, and the Droid manifest (`plugin/.factory-plugin/`, with
+  `plugin/hooks/droid-hooks.json`), and the dsh plugin (`dsh/`, a plain ES module mounted by its
+  bundle patch); `lib/` links the package
 - `experiments/` — benchmark-only: `te_bench/` (adapters, arms, facade, benchmark-only
   controllers), `te_harness/` (Docker runners), `scripts/`, `workloads/`, its own `tests/`;
   its `README.md` is the run book
@@ -38,9 +40,10 @@ agent behavior, and `docs/ARCHITECTURE.md` for how the package fits together.
 - On-disk state names (`injection.json`, `untool.json`, `envelope.json`, event kinds) are a
   compatibility surface; renaming them strands what users have learned.
 - Settings keep their earlier names as aliases (`inject`, `untool`, `spiral`, ...; see
-  `plugin/config.py`); write new code against the current names.
+  `tokeneconomizer/plugin/config.py`); write new code against the current names.
 - No run outputs in the repository: transcripts, rows, streams, figures rendered from runs and
-  tables derived from them stay out of git (`.gitignore`). The one exception is the paper's
+  tables derived from them stay out of git (`.gitignore`), except the trimmed, scrubbed agent
+  sessions under `tests/fixtures/` that the readers are tested on. The one exception is the paper's
   headline results in `README.md` (the line under the badges, the Results section, and the
   teaser's closing results, which read `docs/assets/results_overview.py`'s `ROWS`; that script
   also draws `results_overview.*`, which the README no longer shows): quoted from the paper's

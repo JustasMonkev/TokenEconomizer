@@ -4,11 +4,23 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
+from ..trace import set_tool_roles
 from . import repos
 from .config import LiveConfig, load_config
 from .paths import RepoId, repo_identity, repo_state_dir, state_root
 from .store import Store
 
+# The background `te` runs in the repository, and a checkout decides what sits there: with
+# `python -m` the working directory came first on sys.path, and an inherited PYTHONPATH with an
+# empty, `.` or relative element puts it there too, so a `json.py`, `runpy.py`,
+# `sitecustomize.py` or `tokeneconomizer/` it carries would run with the plugin's rights,
+# outside the agent's sandbox. `-E` ignores every PYTHON* variable (UTF-8 mode comes from
+# `-X utf8` instead), `-s` the user site, and the bootstrap drops the empty entry `-c` adds
+# and puts the plugin's own directory, its first argument, in front before anything is
+# imported. `-P` would do the last part only from Python 3.11 on.
+_RUN_CLI = ("import sys; sys.path[:] = [sys.argv.pop(1)] + [p for p in sys.path if p]; "
+            "import runpy; "
+            "runpy.run_module('tokeneconomizer.plugin.cli', run_name='__main__', alter_sys=True)")
 
 @dataclass
 class LiveContext:
@@ -54,6 +66,7 @@ class LiveContext:
         ctx = cls(host=host, repo=repo, root=root, store=Store(base),
                   config=load_config(root, repo_dir=os.path.dirname(base), env=env), env=env,
                   unsettled=unsettled)
+        set_tool_roles(ctx.config.tool_roles)
         if settle:
             ctx.settle()
         return ctx
@@ -69,6 +82,7 @@ class LiveContext:
             # A merge may have brought this repository its settings file.
             self.config = load_config(self.root, repo_dir=os.path.dirname(self.store.base),
                                       env=self.env)
+            set_tool_roles(self.config.tool_roles)
 
     def spawn(self, argv, log_name):
         """Run `te <argv>` for this host and repository in a detached process, its output
@@ -80,17 +94,23 @@ class LiveContext:
         env["PYTHONPATH"] = core + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH")
                                     else "")
         # It reads session logs and the agents' output, which are UTF-8 whatever the locale.
+        # Both variables stay for what it starts in turn; `te` itself ignores them (`-E`).
         env["PYTHONUTF8"] = "1"
-        cmd = [sys.executable, "-m", "tokeneconomizer.plugin.cli", *argv,
+        cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-c", _RUN_CLI, core, *argv,
                "--host", self.host.name, "--cwd", self.repo.root]
         self.store.ensure()
+        # A short-lived checkout (a review copy, a temporary worktree) can be gone by the time
+        # a hook spawns: Windows then refuses the start (WinError 267), and POSIX raises
+        # FileNotFoundError. The job takes the repository from `--cwd`, so run it from the
+        # store instead.
+        run_dir = self.repo.root if os.path.isdir(self.repo.root) else self.store.base
         if os.name == "nt":
             from . import winspawn
-            return winspawn.spawn(cmd, self.repo.root, env, self.store.path(log_name))
+            return winspawn.spawn(cmd, run_dir, env, self.store.path(log_name))
         log = open(self.store.path(log_name), "a", encoding="utf-8")
         try:
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                             cwd=self.repo.root, env=env, start_new_session=True)
+                             cwd=run_dir, env=env, start_new_session=True)
         finally:
             log.close()
         return True
