@@ -338,10 +338,15 @@ CLAUDE_SIDE_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
 
 def claude_lean(cli):
     """`--system-prompt` with a one-line prompt, when this Claude Code has it (see
-    `SIDE_SYSTEM_PROMPT`). Not for the catalog probes, which must see the session's own."""
-    if "--system-prompt" not in _claude_help(cli):
-        return []
-    return ["--system-prompt", SIDE_SYSTEM_PROMPT]
+    `SIDE_SYSTEM_PROMPT`), plus `--disable-slash-commands` on builds without `--safe-mode`.
+    Not for the catalog probes, which must see the session's own."""
+    help_text = _claude_help(cli)
+    flags = []
+    if "--system-prompt" in help_text:
+        flags += ["--system-prompt", SIDE_SYSTEM_PROMPT]
+    if "--disable-slash-commands" in help_text and "--safe-mode" not in help_text:
+        flags.append("--disable-slash-commands")
+    return flags
 
 
 def claude_safe_mode(cli):

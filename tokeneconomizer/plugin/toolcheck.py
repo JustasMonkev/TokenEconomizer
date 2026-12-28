@@ -196,6 +196,41 @@ def _copilot_version(cli="copilot"):
         return None
 
 
+CATALOG_RETRY_S = 24 * 3600
+CATALOG_STALE_S = 30 * 86400
+_CATALOG_HOSTS = ("claude", "copilot")
+
+
+def _cli_sig(host, cli=None, env=None):
+    """[realpath, mtime_ns, size] for `host`'s CLI binary, or None when not found on disk."""
+    search_path = (env or {}).get("PATH") if env is not None else None
+    path = None
+    if host == "claude":
+        cand = cli or claude_cli()
+        path = cand if cand and os.path.exists(cand) else shutil.which(
+            cand or "claude", path=search_path)
+    elif host == "copilot":
+        cand = cli or "copilot"
+        path = cand if os.path.exists(cand) else shutil.which(cand, path=search_path)
+    if not path:
+        return None
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+        return [real, st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def refresh_catalog(state_root, cli=None, host="claude"):
     """Record the tool list a fresh session loads on this machine."""
     if host == "copilot":
@@ -204,8 +239,12 @@ def refresh_catalog(state_root, cli=None, host="claude"):
         if not tools:
             raise RuntimeError("could not capture the tool list of a `copilot -p` request")
         path = live_adapter.catalog_path(state_root, "copilot")
-        _write_json(path, {"tools": sorted(tools), "copilot_version": _copilot_version(),
-                           "probed_at": time.time()})
+        doc = {"tools": sorted(tools), "copilot_version": _copilot_version(cli or "copilot"),
+               "probed_at": time.time()}
+        sig = _cli_sig("copilot", cli=cli)
+        if sig is not None:
+            doc["cli_sig"] = sig
+        _write_json(path, doc)
         return path, sorted(tools)
     if host != "claude":
         raise RuntimeError(f"no catalog probe for {host}")
@@ -213,9 +252,43 @@ def refresh_catalog(state_root, cli=None, host="claude"):
     if not tools:
         raise RuntimeError("could not read the tool list from a `claude -p` init event")
     path = live_adapter.catalog_path(state_root, "claude")
-    _write_json(path, {"tools": sorted(tools), "claude_code_version": version,
-                       "probed_at": time.time()})
+    doc = {"tools": sorted(tools), "claude_code_version": version, "probed_at": time.time()}
+    sig = _cli_sig("claude", cli=cli)
+    if sig is not None:
+        doc["cli_sig"] = sig
+    _write_json(path, doc)
     return path, sorted(tools)
+
+
+def maybe_refresh_catalog(ctx, now=None):
+    """Spawn a detached `toolprune refresh-catalog` once per host/CLI install when tool pruning
+    is active and no fresh catalog is on disk. Free (0 model tokens); throttled to at most one
+    attempt per `CATALOG_RETRY_S` for a given binary signature."""
+    host = ctx.host.name
+    if (host not in _CATALOG_HOSTS or ctx.config.toolprune == "off"
+            or not ctx.config.toolprune_auto_catalog or ctx.config.shadow
+            or ctx.env.get("TE_FOLD_SYNC") == "1"):
+        return False
+    sig = _cli_sig(host, env=ctx.env)
+    if sig is None:
+        return False
+    now = time.time() if now is None else float(now)
+    cat = _read_json(live_adapter.catalog_path(ctx.root, host))
+    if cat and cat.get("tools"):
+        if cat.get("cli_sig") == sig:
+            return False
+        if "cli_sig" not in cat and now - float(cat.get("probed_at") or 0) < CATALOG_STALE_S:
+            return False
+    attempt_path = os.path.join(ctx.root, "hosts", host, "catalog_attempt.json")
+    att = _read_json(attempt_path)
+    if att and att.get("cli_sig") == sig and now - float(att.get("at") or 0) < CATALOG_RETRY_S:
+        return False
+    try:
+        _write_json(attempt_path, {"at": now, "cli_sig": sig})
+    except OSError:
+        return False
+    ctx.spawn(["toolprune", "refresh-catalog"], "catalog.log")
+    return True
 
 
 def _prompt_tokens(extra_args, cli=None, timeout=180):

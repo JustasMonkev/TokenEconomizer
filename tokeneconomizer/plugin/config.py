@@ -43,6 +43,12 @@ person can tune by hand:
   * toolprune_quiet_minutes     -- how long every session of the repository must have been idle
                                    before `auto` writes a deny list (0: at once), so that no
                                    conversation resumed with a warm prompt cache loses it;
+  * toolprune_batch_days        -- minimum days between incremental `auto` deny-list updates
+                                   once a list is already applied (0: no batch cooldown),
+                                   unless at least 3 new items have accumulated;
+  * toolprune_auto_catalog      -- on Claude Code and Copilot, refresh the local tool catalog
+                                   in the background once per CLI version after a session folds
+                                   so always-loaded unused tools join the evidence automatically;
   * tool_roles                  -- tools the mechanisms do not know by name, each given the role
                                    of a built-in one, comma-separated `tool=role` (a tool may be
                                    a pattern; role: shell, edit or read), such as an MCP server's
@@ -51,7 +57,7 @@ person can tune by hand:
                                    edit tool's file as edited;
   * loopguard_aggr              -- the guard's threshold preset;
   * loopguard_nudges            -- redirects per prompt-turn before the guard only notifies;
-  * loopguard_single_pass       -- when on (default off), ask the stuck judge for the redirect
+  * loopguard_single_pass       -- when on (default on), ask the stuck judge for the redirect
                                    in the same model call if judge and redirect share a route;
   * loopguard.<name>            -- one guard threshold, pinned over the preset and over what the
                                    repository's history learned (LOOPGUARD_KEYS);
@@ -210,12 +216,14 @@ class LiveConfig:
     toolprune_min_sessions: int = 2
     toolprune_sessions: int = 5
     toolprune_quiet_minutes: int = 60
+    toolprune_batch_days: int = 7
+    toolprune_auto_catalog: bool = True
     toolprune_protect: list = field(default_factory=list)
     tool_roles: list = field(default_factory=list)
     loopguard: str = "nudge"
     loopguard_aggr: str = "default"
     loopguard_nudges: int = 1
-    loopguard_single_pass: bool = False
+    loopguard_single_pass: bool = True
     loopguard_thresholds: dict = field(default_factory=dict)
     repomap: str = "off"
     repomap_tokens: int = 2048
@@ -261,7 +269,7 @@ class LiveConfig:
                 "codex_paid_effort": ("", "none", "minimal", "low", "medium", "high", "xhigh",
                                       "max")}
     # The smallest value a number setting takes, where it is not 1.
-    _MIN = {"toolprune_quiet_minutes": 0}
+    _MIN = {"toolprune_quiet_minutes": 0, "toolprune_batch_days": 0}
 
     def as_dict(self):
         d = asdict(self)
@@ -387,6 +395,8 @@ _ENV = {"TE_MODE": "mode", "TE_SHADOW": "shadow",
         "TE_MICROSKILLS_PROPOSE_EVERY": "microskills_propose_every",
         "TE_TOOLPRUNE": "toolprune", "TE_TOOLPRUNE_EVIDENCE": "toolprune_evidence",
         "TE_TOOLPRUNE_QUIET_MINUTES": "toolprune_quiet_minutes",
+        "TE_TOOLPRUNE_BATCH_DAYS": "toolprune_batch_days",
+        "TE_TOOLPRUNE_AUTO_CATALOG": "toolprune_auto_catalog",
         "TE_TOOLPRUNE_MIN_SESSIONS": "toolprune_min_sessions",
         "TE_TOOLPRUNE_SESSIONS": "toolprune_sessions",
         "TE_TOOLPRUNE_PROTECT": "toolprune_protect", "TE_TOOL_ROLES": "tool_roles",

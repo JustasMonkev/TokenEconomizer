@@ -414,6 +414,12 @@ def _toolprune_show(ctx, unt):
         print(f"pending: written once this repository's sessions have been idle "
               f"{ctx.config.toolprune_quiet_minutes} minutes, so that no conversation you "
               f"resume re-reads its cached prompt (`toolprune apply` writes it now)")
+        if (denylist.applied_for(ctx.store, ctx.repo.root, host)
+                and ctx.config.toolprune_batch_days > 0
+                and len(pending) < fold.BATCH_MIN_ITEMS):
+            print(f"  (batched: waits up to {ctx.config.toolprune_batch_days} day(s) or "
+                  f"{fold.BATCH_MIN_ITEMS} items between incremental updates to avoid repeated "
+                  f"prompt-cache resets)")
     kept = denylist.kept_for(ctx.store, ctx.repo.root, host)
     if kept:
         print(f"kept, as you gave them back (`toolprune apply NAME` removes one again): "
@@ -480,7 +486,7 @@ def _wait_and_apply(args):
     try:
         while True:
             wait = fold.apply_pending(ctx)
-            if wait is None:
+            if wait is None or wait > fold.PENDING_MAX_S:
                 return 0
             time.sleep(min(max(wait, 1.0), fold.WAITER_POLL_S))
             os.utime(beat)
@@ -734,6 +740,8 @@ def _config_view(cfg):
                       "toolprune_min_sessions": d.pop("toolprune_min_sessions"),
                       "toolprune_sessions": d.pop("toolprune_sessions"),
                       "toolprune_quiet_minutes": d.pop("toolprune_quiet_minutes"),
+                      "toolprune_batch_days": d.pop("toolprune_batch_days"),
+                      "toolprune_auto_catalog": d.pop("toolprune_auto_catalog"),
                       "toolprune_protect": d.pop("toolprune_protect")},
         "loopguard": {
             "state": "off" if cfg.loopguard == "off" else "on",
