@@ -447,6 +447,7 @@ class TurnGuard:
         self.last_green_verify = int(d.get("last_green_verify", 0))
         self.judge_clear_errors = d.get("judge_clear_errors")
         self.judge_clear_repeats = d.get("judge_clear_repeats")
+        self.judge_clear_error_turn = d.get("judge_clear_error_turn")
 
     def to_dict(self):
         return {"turn_key": self.turn_key, "st": state_to_dict(self.st),
@@ -463,7 +464,8 @@ class TurnGuard:
                 "held": self.held, "last_error_turn": self.last_error_turn,
                 "last_green_verify": self.last_green_verify,
                 "judge_clear_errors": self.judge_clear_errors,
-                "judge_clear_repeats": self.judge_clear_repeats}
+                "judge_clear_repeats": self.judge_clear_repeats,
+                "judge_clear_error_turn": self.judge_clear_error_turn}
 
     # ---- outcome tracking for the ended-green proxy ----------------------------------
     def _track(self, name, result, exit_code, shell_edits, verifies):
@@ -515,21 +517,24 @@ class TurnGuard:
         return (digest or "").replace(self._NOT_GREEN, self.verification_state())
 
     # ---- the judge, rate-limited with backoff exactly as NudgeGuard._sampled_judge ----
-    def _backoff(self, v, seen_errors=None, seen_repeats=None):
+    def _backoff(self, v, seen_errors=None, seen_repeats=None, seen_error_turn=None):
         if v and v.get("stuck") is False:
             self.judge_gap = min(self.JUDGE_MAX_GAP, self.judge_gap + self.JUDGE_BASE_GAP)
             self.judge_clear_errors = (self.st.error_outputs if seen_errors is None
                                        else seen_errors)
             self.judge_clear_repeats = (self.st.repeated_fail_sigs if seen_repeats is None
                                         else seen_repeats)
+            self.judge_clear_error_turn = (self.last_error_turn if seen_error_turn is None
+                                           else seen_error_turn)
         else:
             self.judge_gap = self.JUDGE_BASE_GAP
 
     def _should_skip_new_judge(self, thr):
         """In trouble-sign-driven live mode (`gate_over_envelope=False`), skip starting a new
         paid judge call when there is no fresh failure evidence: either the latest verification
-        passed after the latest edit with no error since, or the judge already cleared this
-        segment as productive and no new error or repeated failure has occurred since."""
+        passed after the latest edit with no error or explicit failure since, or the judge
+        already cleared this segment as productive and no new error, repeated failure, or
+        explicit failed outcome has occurred since."""
         if thr is None or thr.get("gate_over_envelope", True):
             return False
         if (self.last_green_verify > 0
@@ -540,7 +545,10 @@ class TurnGuard:
         if (self.judge_clear_errors is not None
                 and self.st.error_outputs <= self.judge_clear_errors
                 and self.st.repeated_fail_sigs <= (self.judge_clear_repeats or 0)):
-            return True
+            clear_turn = (self.judge_last if self.judge_clear_error_turn is None
+                          else self.judge_clear_error_turn)
+            if self.last_error_turn <= clear_turn:
+                return True
         return False
 
     def _sampled(self, judge, thr=None):
@@ -551,14 +559,16 @@ class TurnGuard:
                 return None
             self.judge_last = self.st.turns
             self.judge_calls += 1
-            seen_err, seen_rep = self.st.error_outputs, self.st.repeated_fail_sigs
+            seen_err = self.st.error_outputs
+            seen_rep = self.st.repeated_fail_sigs
+            seen_turn = self.last_error_turn
             try:
                 v = judge(self.live_digest(digest))
             except Exception:
                 v = None
             if v:
                 self.judge_tokens += v.get("_tokens") or 0
-            self._backoff(v, seen_err, seen_rep)
+            self._backoff(v, seen_err, seen_rep, seen_turn)
             return v
         return call
 
@@ -576,7 +586,8 @@ class TurnGuard:
                     self.nudge_ready = (v.get("_nudge") or "").strip() or None
                 seen_err = (pending.get("errors") if isinstance(pending, dict) else None)
                 seen_rep = (pending.get("repeats") if isinstance(pending, dict) else None)
-                self._backoff(v, seen_err, seen_rep)
+                seen_turn = (pending.get("error_turn") if isinstance(pending, dict) else None)
+                self._backoff(v, seen_err, seen_rep, seen_turn)
                 return v or None
             if self.judge_pending:
                 if time.time() - float(self.judge_pending.get("since") or 0) < self.JUDGE_STALE_S:
@@ -592,7 +603,8 @@ class TurnGuard:
             if job:
                 self.judge_pending = {"id": job, "since": time.time(), "segment": self.segment,
                                       "errors": self.st.error_outputs,
-                                      "repeats": self.st.repeated_fail_sigs}
+                                      "repeats": self.st.repeated_fail_sigs,
+                                      "error_turn": self.last_error_turn}
             return None
         return call
 
@@ -629,7 +641,7 @@ class TurnGuard:
         errors_before = self.st.error_outputs
         self.st.update(name, args or {}, result or "", failed)
         self.whole.update(name, args or {}, result or "", failed)
-        if self.st.error_outputs > errors_before:
+        if failed is True or self.st.error_outputs > errors_before:
             self.last_error_turn = self.st.turns
         if verifies and not TEST_RUN_RE.search(cmd):
             # `SpiralState` counts the Python runners its thresholds were tuned on; the turn's
@@ -717,6 +729,7 @@ class TurnGuard:
         self.last_green_verify = 0
         self.judge_clear_errors = None
         self.judge_clear_repeats = None
+        self.judge_clear_error_turn = None
 
     def summary(self, stopped_normally=True):
         return {"turn_key": self.turn_key, "tool_calls": self.cum_turns,

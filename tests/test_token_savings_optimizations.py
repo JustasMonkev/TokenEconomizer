@@ -423,6 +423,48 @@ def test_loopguard_still_polls_inflight_judge_after_green_recovery():
     assert g.judge_pending is None
 
 
+def test_loopguard_explicit_nonzero_exit_without_err_re_invalidates_suppression():
+    """Explicit non-zero exit codes whose output does not match ERR_RE (e.g. exit 127
+    'command not found') must still invalidate both green-verify and productive-verdict
+    suppression, including when they arrive while a judge job is in flight."""
+    # 1. After green verification: repeated exit 127 'command not found' wakes the judge.
+    g, j = TurnGuard(turn_key="t5"), _StubAsyncJudge()
+    thr = _live_thr()
+    for _ in range(2):
+        g.fold("Edit", {"file_path": "/r/a.py"}, "ok", envelope=10, thr=thr, judge=j)
+        g.fold("Bash", {"command": "pytest -q"}, "AssertionError: bad", 1,
+               envelope=10, thr=thr, judge=j)
+    g.fold("Edit", {"file_path": "/r/a.py"}, "ok", envelope=10, thr=thr, judge=j)
+    g.fold("Bash", {"command": "pytest -q"}, "5 passed in 0.2s", 0,
+           envelope=10, thr=thr, judge=j)
+    assert len(j.started) == 0
+
+    g.fold("Bash", {"command": "nonexistent_tool"}, "bash: nonexistent_tool: command not found",
+           127, envelope=10, thr=thr, judge=j)
+    assert len(j.started) == 1
+
+    # 2. After productive verdict (with round-trip persistence): exit 127 wakes judge again.
+    j.verdict = {"stuck": False, "confidence": 0.85, "reason": "trying tool"}
+    g.fold("Read", {"file_path": "/r/a.py"}, "code", None, envelope=10, thr=thr, judge=j)
+    g = TurnGuard(data=g.to_dict())
+    for k in range(g.judge_gap + 2):
+        g.fold("Read", {"file_path": f"/r/f{k}.py"}, "ok", None, envelope=10, thr=thr, judge=j)
+    assert len(j.started) == 1
+
+    g.fold("Bash", {"command": "nonexistent_tool"}, "bash: nonexistent_tool: command not found",
+           127, envelope=10, thr=thr, judge=j)
+    assert len(j.started) == 2
+
+    # 3. Explicit exit 127 arriving while judge job 2 is still in flight is NOT masked.
+    g.fold("Bash", {"command": "nonexistent_tool"}, "bash: nonexistent_tool: command not found",
+           127, envelope=10, thr=thr, judge=j)
+    j.verdict = {"stuck": False, "confidence": 0.8, "reason": "ok"}
+    g.fold("Read", {"file_path": "/r/a.py"}, "ok", None, envelope=10, thr=thr, judge=j)
+    for k in range(g.judge_gap):
+        g.fold("Read", {"file_path": f"/r/x{k}.py"}, "ok", None, envelope=10, thr=thr, judge=j)
+    assert len(j.started) == 3
+
+
 # ---------------------------------------------------------------------------
 # 4. Cache-safe incremental tool-pruning batching & auto catalog refresh
 # ---------------------------------------------------------------------------
